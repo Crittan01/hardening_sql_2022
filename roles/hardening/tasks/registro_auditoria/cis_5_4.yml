@@ -1,0 +1,337 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 5.4 - SQL Server Audit ===========
+- name: Fase 1 - SQL Server Audit (CIS 5.4)
+  block:
+    - name: Fase 1 (Check) - Verificar SQL Server Audit
+      block:
+        - name: (Check - CIS 5.4) - Capturar configuración de SQL Server Audit
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_5_4_check }}"
+            -h-1 -W -s "|"
+          register: sql_audit_result
+          changed_when: false
+          vars:
+            hardening_cis_5_4_check: >-
+              SET NOCOUNT ON;
+              SELECT
+              S.name AS 'Audit_Name'
+              ,CASE S.is_state_enabled
+              WHEN 1 THEN 'Y'
+              WHEN 0 THEN 'N' END AS 'Audit_Enabled'
+              ,S.type_desc AS 'Write_Location'
+              ,SA.name AS 'Audit_Specification_Name'
+              ,CASE SA.is_state_enabled
+              WHEN 1 THEN 'Y'
+              WHEN 0 THEN 'N' END AS 'Audit_Specification_Enabled'
+              ,SAD.audit_action_name
+              ,SAD.audited_result
+              FROM sys.server_audit_specification_details AS SAD
+              JOIN sys.server_audit_specifications AS SA
+              ON SAD.server_specification_id = SA.server_specification_id
+              JOIN sys.server_audits AS S
+              ON SA.audit_guid = S.audit_guid
+              WHERE SAD.audit_action_id IN ('CNAU', 'LGFL', 'LGSD', 'ADDP', 'ADSP', 'OPSV')
+              or (SAD.audit_action_id IN ('DAGS', 'DAGF')
+              and (select count(*) from sys.databases where containment=1) > 0);
+
+        - name: (Check - CIS 5.4) - Procesar resultado inicial
+          ansible.builtin.set_fact:
+            sql_audit_raw: "{{ sql_audit_result.stdout_lines }}"
+
+        - name: (Check - CIS 5.4) - Mostrar resultado inicial
+          ansible.builtin.debug:
+            msg: "Configuración actual de SQL Server Audit: {{ sql_audit_raw }}"
+
+        # Verificar si se requiere remediación
+        - name: (Check - CIS 5.4) - Verificar si se requiere remediación
+          ansible.builtin.set_fact:
+            cis_5_4_has_audit: "{{ sql_audit_raw | select('search', 'Y.*Y') | list | length > 0 }}"
+            cis_5_4_has_failed_login: "{{ sql_audit_raw | select('search', 'FAILED_LOGIN_GROUP') | list | length > 0 }}"
+            cis_5_4_has_successful_login: "{{ sql_audit_raw | select('search', 'SUCCESSFUL_LOGIN_GROUP') | list | length > 0 }}"
+            cis_5_4_has_audit_change: "{{ sql_audit_raw | select('search', 'AUDIT_CHANGE_GROUP') | list | length > 0 }}"
+            cis_5_4_has_db_role_change: "{{ sql_audit_raw | select('search', 'DATABASE_ROLE_MEMBER_CHANGE_GROUP') | list | length > 0 }}"
+            cis_5_4_has_server_role_change: "{{ sql_audit_raw | select('search', 'SERVER_ROLE_MEMBER_CHANGE_GROUP') | list | length > 0 }}"
+            cis_5_4_has_server_operation: "{{ sql_audit_raw | select('search', 'SERVER_OPERATION_GROUP') | list | length > 0 }}"
+
+        - name: (Check - CIS 5.4) - Evaluar cumplimiento
+          ansible.builtin.set_fact:
+            cis_5_4_compliant_initial:
+              "{{ cis_5_4_has_audit and cis_5_4_has_failed_login and cis_5_4_has_successful_login and
+              cis_5_4_has_audit_change and cis_5_4_has_db_role_change and
+              cis_5_4_has_server_role_change and cis_5_4_has_server_operation }}"
+            cis_5_4_needs_remediation:
+              "{{ not (cis_5_4_has_audit and cis_5_4_has_failed_login and cis_5_4_has_successful_login and
+              cis_5_4_has_audit_change and cis_5_4_has_db_role_change and
+              cis_5_4_has_server_role_change and cis_5_4_has_server_operation) }}"
+
+        - name: (Check - CIS 5.4) - Mostrar evaluación de cumplimiento
+          ansible.builtin.debug:
+            msg:
+              - "¿Tiene audit habilitado?: {{ cis_5_4_has_audit }}"
+              - "¿Tiene FAILED_LOGIN_GROUP?: {{ cis_5_4_has_failed_login }}"
+              - "¿Tiene SUCCESSFUL_LOGIN_GROUP?: {{ cis_5_4_has_successful_login }}"
+              - "¿Cumple inicialmente?: {{ cis_5_4_compliant_initial }}"
+              - "¿Necesita remediación?: {{ cis_5_4_needs_remediation }}"
+
+    # BLOQUE PARA MODO ASSESSMENT
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 5.4) - Establecer variables finales usando los valores iniciales
+          ansible.builtin.set_fact:
+            sql_audit_final_raw: "{{ sql_audit_raw }}"
+            cis_5_4_compliant_final: "{{ cis_5_4_compliant_initial }}"
+            cis_5_4_was_remediated: false
+
+    # REMEDIACIÓN EN PASOS
+    - name: Fase 1 (Remediation) - Configurar SQL Server Audit
+      when: cis_5_4_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        # Paso 1: Verificar y crear la auditoría principal
+        - name: (Remediation - CIS 5.4) - Paso 1 - Crear auditoría TrackLogins si no existe
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ audit_creation_sql }}"
+          register: audit_creation_result
+          failed_when: false
+          vars:
+            audit_creation_sql: >-
+              SET NOCOUNT ON;
+              IF NOT EXISTS (SELECT 1 FROM sys.server_audits WHERE name = 'TrackLogins')
+              BEGIN
+                  CREATE SERVER AUDIT TrackLogins TO APPLICATION_LOG;
+                  PRINT 'Auditoría TrackLogins creada exitosamente';
+              END
+              ELSE
+              BEGIN
+                  PRINT 'Auditoría TrackLogins ya existe';
+              END
+
+        - name: (Remediation - CIS 5.4) - Mostrar resultado de creación de auditoría
+          ansible.builtin.debug:
+            msg: "Resultado creación auditoría: {{ audit_creation_result.stdout_lines }}"
+
+        # Paso 2: Limpiar especificación existente si existe
+        - name: (Remediation - CIS 5.4) - Paso 2 - Limpiar especificación existente
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ spec_cleanup_sql }}"
+          register: spec_cleanup_result
+          failed_when: false
+          vars:
+            spec_cleanup_sql: >-
+              SET NOCOUNT ON;
+              IF EXISTS (SELECT 1 FROM sys.server_audit_specifications WHERE name = 'TrackAllLogins')
+              BEGIN
+                  ALTER SERVER AUDIT SPECIFICATION TrackAllLogins WITH (STATE = OFF);
+                  DROP SERVER AUDIT SPECIFICATION TrackAllLogins;
+                  PRINT 'Especificación TrackAllLogins existente eliminada';
+              END
+              ELSE
+              BEGIN
+                  PRINT 'No existe especificación TrackAllLogins previa';
+              END
+
+        - name: (Remediation - CIS 5.4) - Mostrar resultado de limpieza
+          ansible.builtin.debug:
+            msg: "Resultado limpieza especificación: {{ spec_cleanup_result.stdout_lines }}"
+
+        # Paso 3: Crear nueva especificación de auditoría
+        - name: (Remediation - CIS 5.4) - Paso 3 - Crear especificación de auditoría
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ spec_creation_sql }}"
+          register: spec_creation_result
+          failed_when: false
+          vars:
+            spec_creation_sql: >-
+              SET NOCOUNT ON;
+              CREATE SERVER AUDIT SPECIFICATION TrackAllLogins
+              FOR SERVER AUDIT TrackLogins
+              ADD (FAILED_LOGIN_GROUP),
+              ADD (SUCCESSFUL_LOGIN_GROUP),
+              ADD (AUDIT_CHANGE_GROUP),
+              ADD (DATABASE_ROLE_MEMBER_CHANGE_GROUP),
+              ADD (SERVER_ROLE_MEMBER_CHANGE_GROUP),
+              ADD (SERVER_OPERATION_GROUP),
+              ADD (SUCCESSFUL_DATABASE_AUTHENTICATION_GROUP),
+              ADD (FAILED_DATABASE_AUTHENTICATION_GROUP)
+              WITH (STATE = ON);
+              PRINT 'Especificación de auditoría TrackAllLogins creada y habilitada';
+
+        - name: (Remediation - CIS 5.4) - Mostrar resultado de creación de especificación
+          ansible.builtin.debug:
+            msg: "Resultado creación especificación: {{ spec_creation_result.stdout_lines }}"
+
+        # Paso 4: Habilitar la auditoría principal
+        - name: (Remediation - CIS 5.4) - Paso 4 - Habilitar auditoría principal
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ audit_enable_sql }}"
+          register: audit_enable_result
+          failed_when: false
+          vars:
+            audit_enable_sql: >-
+              SET NOCOUNT ON;
+              ALTER SERVER AUDIT TrackLogins WITH (STATE = ON);
+              PRINT 'Auditoría TrackLogins habilitada exitosamente';
+
+        - name: (Remediation - CIS 5.4) - Mostrar resultado de habilitación
+          ansible.builtin.debug:
+            msg: "Resultado habilitación auditoría: {{ audit_enable_result.stdout_lines }}"
+
+        # Paso 5: Verificar configuración después de remediación
+        - name: (Remediation - CIS 5.4) - Paso 5 - Verificar configuración después de remediación
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_5_4_check }}"
+            -h-1 -W -s "|"
+          register: final_check_result
+          changed_when: false
+          vars:
+            hardening_cis_5_4_check: >-
+              SET NOCOUNT ON;
+              SELECT
+              S.name AS 'Audit_Name'
+              ,CASE S.is_state_enabled
+              WHEN 1 THEN 'Y'
+              WHEN 0 THEN 'N' END AS 'Audit_Enabled'
+              ,S.type_desc AS 'Write_Location'
+              ,SA.name AS 'Audit_Specification_Name'
+              ,CASE SA.is_state_enabled
+              WHEN 1 THEN 'Y'
+              WHEN 0 THEN 'N' END AS 'Audit_Specification_Enabled'
+              ,SAD.audit_action_name
+              ,SAD.audited_result
+              FROM sys.server_audit_specification_details AS SAD
+              JOIN sys.server_audit_specifications AS SA
+              ON SAD.server_specification_id = SA.server_specification_id
+              JOIN sys.server_audits AS S
+              ON SA.audit_guid = S.audit_guid
+              WHERE SAD.audit_action_id IN ('CNAU', 'LGFL', 'LGSD', 'ADDP', 'ADSP', 'OPSV')
+              or (SAD.audit_action_id IN ('DAGS', 'DAGF')
+              and (select count(*) from sys.databases where containment=1) > 0);
+
+        - name: (Remediation - CIS 5.4) - Procesar resultado final
+          ansible.builtin.set_fact:
+            sql_audit_final_raw: "{{ final_check_result.stdout_lines }}"
+            cis_5_4_has_audit_final:
+              "{{ final_check_result.stdout_lines | select('search', 'Y.*Y')
+              | list | length > 0 }}"
+            cis_5_4_has_failed_login_final:
+              "{{ final_check_result.stdout_lines | select('search', 'FAILED_LOGIN_GROUP')
+              | list | length > 0 }}"
+            cis_5_4_has_successful_login_final:
+              "{{ final_check_result.stdout_lines | select('search', 'SUCCESSFUL_LOGIN_GROUP')
+              | list | length > 0 }}"
+            cis_5_4_has_audit_change_final:
+              "{{ final_check_result.stdout_lines | select('search', 'AUDIT_CHANGE_GROUP')
+              | list | length > 0 }}"
+            cis_5_4_has_db_role_change_final:
+              "{{ final_check_result.stdout_lines | select('search', 'DATABASE_ROLE_MEMBER_CHANGE_GROUP')
+              | list | length > 0 }}"
+            cis_5_4_has_server_role_change_final:
+              "{{ final_check_result.stdout_lines | select('search', 'SERVER_ROLE_MEMBER_CHANGE_GROUP')
+              | list | length > 0 }}"
+            cis_5_4_has_server_operation_final:
+              "{{ final_check_result.stdout_lines | select('search', 'SERVER_OPERATION_GROUP')
+              | list | length > 0 }}"
+
+        - name: (Remediation - CIS 5.4) - Evaluar cumplimiento final
+          ansible.builtin.set_fact:
+            cis_5_4_compliant_final:
+              "{{ cis_5_4_has_audit_final and cis_5_4_has_failed_login_final and cis_5_4_has_successful_login_final and
+              cis_5_4_has_audit_change_final and cis_5_4_has_db_role_change_final and
+              cis_5_4_has_server_role_change_final and cis_5_4_has_server_operation_final }}"
+            cis_5_4_was_remediated: true
+
+        - name: (Remediation - CIS 5.4) - Mostrar resultado final de remediación
+          ansible.builtin.debug:
+            msg:
+              - "Configuración final de auditoría: {{ sql_audit_final_raw }}"
+              - "¿Cumple después de remediación?: {{ cis_5_4_compliant_final }}"
+              - "¿Auditoría habilitada?: {{ cis_5_4_has_audit_final }}"
+
+    # BLOQUE: cuando no se requiere remediación
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_5_4_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 5.4) - Establecer variables finales usando los valores iniciales
+          ansible.builtin.set_fact:
+            sql_audit_final_raw: "{{ sql_audit_raw }}"
+            cis_5_4_compliant_final: "{{ cis_5_4_compliant_initial }}"
+            cis_5_4_was_remediated: false
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de SQL Server Audit a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_5_4] }}"
+  vars:
+    instance_result_cis_5_4:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_5_4:
+        cis_id: "CIS 5.4"
+        parametro: "Login Auditing"
+        description: "Asegúrese de que la auditoría de login está configurada y habilitada"
+        initial_state:
+          output_raw: "{{ sql_audit_raw }}"
+          has_audit: "{{ cis_5_4_has_audit | default(false) }}"
+          has_failed_login: "{{ cis_5_4_has_failed_login | default(false) }}"
+          has_successful_login: "{{ cis_5_4_has_successful_login | default(false) }}"
+          has_audit_change: "{{ cis_5_4_has_audit_change | default(false) }}"
+          has_db_role_change: "{{ cis_5_4_has_db_role_change | default(false) }}"
+          has_server_role_change: "{{ cis_5_4_has_server_role_change | default(false) }}"
+          has_server_operation: "{{ cis_5_4_has_server_operation | default(false) }}"
+        final_state:
+          output_raw: "{{ sql_audit_final_raw }}"
+          has_audit: "{{ cis_5_4_has_audit_final | default(cis_5_4_has_audit) | default(false) }}"
+          has_failed_login: "{{ cis_5_4_has_failed_login_final | default(cis_5_4_has_failed_login) | default(false) }}"
+          has_successful_login: "{{ cis_5_4_has_successful_login_final | default(cis_5_4_has_successful_login) | default(false) }}"
+          has_audit_change: "{{ cis_5_4_has_audit_change_final | default(cis_5_4_has_audit_change) | default(false) }}"
+          has_db_role_change: "{{ cis_5_4_has_db_role_change_final | default(cis_5_4_has_db_role_change) | default(false) }}"
+          has_server_role_change: "{{ cis_5_4_has_server_role_change_final | default(cis_5_4_has_server_role_change) | default(false) }}"
+          has_server_operation: "{{ cis_5_4_has_server_operation_final | default(cis_5_4_has_server_operation) | default(false) }}"
+        compliant_initial: "{{ cis_5_4_compliant_initial }}"
+        compliant_final: "{{ cis_5_4_compliant_final }}"
+        was_remediated: "{{ cis_5_4_was_remediated }}"
+        verificacion: >-
+          SELECT S.name AS 'Audit_Name',
+          CASE S.is_state_enabled WHEN 1 THEN 'Y' WHEN 0 THEN 'N' END AS 'Audit_Enabled',
+          S.type_desc AS 'Write_Location',
+          SA.name AS 'Audit_Specification_Name',
+          CASE SA.is_state_enabled WHEN 1 THEN 'Y' WHEN 0 THEN 'N' END AS 'Audit_Specification_Enabled',
+          SAD.audit_action_name, SAD.audited_result
+          FROM sys.server_audit_specification_details AS SAD
+          JOIN sys.server_audit_specifications AS SA ON SAD.server_specification_id = SA.server_specification_id
+          JOIN sys.server_audits AS S ON SA.audit_guid = S.audit_guid;
+        implementacion: >-
+          -- Paso 1: Crear auditoría
+          CREATE SERVER AUDIT TrackLogins TO APPLICATION_LOG;
+          -- Paso 2: Crear especificación
+          CREATE SERVER AUDIT SPECIFICATION TrackAllLogins FOR SERVER AUDIT TrackLogins
+          ADD (FAILED_LOGIN_GROUP), ADD (SUCCESSFUL_LOGIN_GROUP), ADD (AUDIT_CHANGE_GROUP),
+          ADD (DATABASE_ROLE_MEMBER_CHANGE_GROUP), ADD (SERVER_ROLE_MEMBER_CHANGE_GROUP),
+          ADD (SERVER_OPERATION_GROUP) WITH (STATE = ON);
+          -- Paso 3: Habilitar auditoría
+          ALTER SERVER AUDIT TrackLogins WITH (STATE = ON);
+        nota: >-
+          La configuración de auditoría de SQL Server es esencial para el cumplimiento de seguridad.
+          Se requieren múltiples pasos ejecutados en secuencia para configurar correctamente.

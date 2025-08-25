@@ -1,0 +1,50 @@
+---
+# tasks file for roles/reporte (modificado para múltiples instancias)
+
+# Generar informe HTML directamente con los datos en memoria
+- name: Bloque Hardening CIS
+  when: not reporte_assessment_mode | bool
+  block:
+    - name: Generar informe HARDENING HTML usando el módulo template de Ansible
+      ansible.builtin.template:
+        src: "sql_cis_hardening_report.j2"
+        dest: "{{ log_dir }}/cis_sql_report_hardening_{{ inventory_hostname }}_{{ ansible_date_time.date }}.html"
+        mode: "0755"
+      vars:
+        hostname: "{{ inventory_hostname }}"
+        date: "{{ ansible_date_time.date }}"
+        all_instances: "{{ sql_instances }}"
+        instances_data: "{{ instances_results }}"
+        sql_version_full: "{{ sql_version }}"
+        reinicio_habilitado: "{{ reporte_reinicio_flag | upper }}"
+      delegate_to: server_ansible
+
+    - name: Mostrar ubicación del informe generado
+      ansible.builtin.debug:
+        msg: |
+          "Informe HTML generado en: {{ log_dir }}/cis_sql_report_hardening_{{ inventory_hostname }}_{{ ansible_date_time.date }}.html"
+
+- name: Bloque Assessment CIS
+  when: reporte_assessment_mode | bool
+  block:
+    - name: Generar informe ASSESSMENT HTML usando el módulo template de Ansible
+      ansible.builtin.template:
+        src: "sql_cis_assessment_report.j2"
+        dest: "{{ log_dir }}/cis_sql_report_assessment_{{ inventory_hostname }}_{{ ansible_date_time.date }}.html"
+        mode: "0755"
+      vars:
+        hostname: "{{ inventory_hostname }}"
+        date: "{{ ansible_date_time.date }}"
+        all_instances: "{{ sql_instances }}"
+        instances_data: "{{ instances_results }}"
+        sql_version_full: "{{ sql_version }}"
+        reinicio_habilitado: "{{ reporte_reinicio_flag | upper }}"
+        reporte_assessment_data: "{{ reporte_instances_data }}"
+      delegate_to: server_ansible
+
+    # Mostrar ubicación del informe generado
+    - name: Mostrar ubicación del informe generado
+      ansible.builtin.debug:
+        msg: |
+          "Informe HTML generado en: {{ playbook_dir }}/roles/reporte/files/
+          cis_sql_report_assessment_{{ inventory_hostname }}_{{ ansible_date_time.date }}.html"

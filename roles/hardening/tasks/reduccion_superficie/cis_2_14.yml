@@ -1,0 +1,144 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 2.14 - Rename SA Account ===========
+- name: Fase 1 - Rename SA Account (CIS 2.14)
+  block:
+    - name: Fase 1 (Check) - Verificar si la cuenta SA ha sido renombrada
+      block:
+        - name: (Check - CIS 2.14) - Verificar nombre actual de la cuenta con SID 0x01
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_14_check }}"
+            -h-1 -W
+          register: sa_rename_result
+          changed_when: false
+          vars:
+            hardening_cis_2_14_check: >-
+              SELECT name
+              FROM sys.server_principals
+              WHERE sid = 0x01;
+
+        # Guardar la salida completa
+        - name: (Check - CIS 2.14) - Guardar salida completa
+          ansible.builtin.set_fact:
+            sa_rename_output_full: "{{ sa_rename_result.stdout_lines }}"
+
+        # Establecer varable de nombre Usuario
+        - name: (Check - CIS 2.14) - Establecer variable de nombre deseado
+          ansible.builtin.set_fact:
+            hardening_cis_2_14_new_name: "da"
+
+        # Extraer el nombre actual del login con SID 0x01
+        - name: (Check - CIS 2.14) - Extraer nombre actual
+          ansible.builtin.set_fact:
+            current_sa_name: "{{ sa_rename_result.stdout_lines[0] | trim }}"
+
+        - name: (Check - CIS 2.14) - Mostrar nombre actual de la cuenta con SID 0x01
+          ansible.builtin.debug:
+            msg: "Nombre actual de la cuenta con SID 0x01: {{ current_sa_name }}"
+
+        # Verificar cumplimiento (el nombre no debe ser 'sa')
+        - name: (Check - CIS 2.14) - Evaluar cumplimiento
+          ansible.builtin.set_fact:
+            cis_2_14_compliant_initial: "{{ current_sa_name != 'sa' }}"
+            cis_2_14_needs_remediation: "{{ current_sa_name == 'sa' }}"
+
+    # BLOQUE PARA MODO ASSESSMENT: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 2.14) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_sa_name: "{{ current_sa_name }}"
+            cis_2_14_compliant_final: true
+            cis_2_14_was_remediated: false
+            sa_rename_output_full_final: "{{ sa_rename_output_full }}"
+
+    - name: Fase 1 (Remediation) - Renombrar cuenta SA
+      when: cis_2_14_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 2.14) - Renombrar cuenta SA
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_14_remediation }}"
+            -h-1 -W
+          register: remediation_sa_rename_result
+          failed_when: false # Evita fallos si la cuenta ya está deshabilitada o no existe
+          vars:
+            hardening_cis_2_14_remediation: "ALTER LOGIN sa WITH NAME = [{{ hardening_cis_2_14_new_name }}];"
+
+        # Verificar nuevamente para confirmar la remediación
+        - name: (Remediation - CIS 2.14) - Check Verificar nombre después de la remediación
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_14_check }}"
+            -h-1 -W
+          register: final_check_result
+          changed_when: false
+          vars:
+            hardening_cis_2_14_check: >-
+              SELECT name
+              FROM sys.server_principals
+              WHERE sid = 0x01;
+
+        # Guardar la salida completa final
+        - name: (Remediation - CIS 2.14) - Guardar salida completa final
+          ansible.builtin.set_fact:
+            sa_rename_output_full_final: "{{ final_check_result.stdout_lines }}"
+
+        # Extraer el nombre nuevo
+        - name: (Remediation - CIS 2.14) - Extraer nombre nuevo
+          ansible.builtin.set_fact:
+            final_sa_name: "{{ final_check_result.stdout | trim | regex_replace('\\s+\\(.*', '') }}"
+            cis_2_14_compliant_final: "{{ final_check_result.stdout | trim | regex_replace('\\s+\\(.*', '') != 'sa' }}"
+            cis_2_14_was_remediated: "{{ final_check_result.stdout | trim | regex_replace('\\s+\\(.*', '') != 'sa' }}"
+
+        - name: (Remediation - CIS 2.14) - Mostrar resultado de la remediación
+          ansible.builtin.debug:
+            msg: "Resultado de renombrar la cuenta SA: Ahora es {{ final_sa_name }}"
+
+    # BLOQUE: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_2_14_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 2.14) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_sa_name: "{{ current_sa_name }}"
+            cis_2_14_compliant_final: true
+            cis_2_14_was_remediated: false
+            sa_rename_output_full_final: "{{ sa_rename_output_full }}"
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de Rename SA Account a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_2_14] }}"
+  vars:
+    instance_result_cis_2_14:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_2_14:
+        cis_id: "CIS 2.14"
+        parametro: "Rename SA Account"
+        initial_sa_name: "{{ current_sa_name }}"
+        final_sa_name: "{{ final_sa_name }}"
+        target_name: "{{ hardening_cis_2_14_new_name }}"
+        compliant_initial: "{{ cis_2_14_compliant_initial }}"
+        compliant_final: "{{ cis_2_14_compliant_final | default(false) }}"
+        was_remediated: "{{ cis_2_14_was_remediated | default(false) }}"
+        output_initial: "{{ sa_rename_output_full }}"
+        output_final: "{{ sa_rename_output_full_final | default(sa_rename_output_full) }}"

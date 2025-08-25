@@ -1,0 +1,156 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 3.4 - Autenticación SQL en Bases de Datos Contenidas ===========
+- name: Fase 1 - Identificar bases de datos contenidas
+  block:
+    - name: Fase 1 (Check) - Obtener bases de datos contenidas
+      block:
+        - name: (Check - CIS 3.4) - Obtener lista de bases de datos contenidas
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_3_dbs }}"
+            -h-1 -W
+          register: contained_dbs_result
+          changed_when: false
+          vars:
+            hardening_cis_3_3_dbs: >-
+              SET NOCOUNT ON;
+              SELECT name AS ContainedDB
+              FROM sys.databases
+              WHERE containment = 1 AND state = 0;
+
+        - name: (Check - CIS 3.4) - Procesar lista de bases de datos contenidas
+          ansible.builtin.set_fact:
+            contained_dbs: "{{ contained_dbs_result.stdout_lines | reject('match', '^$') | list }}"
+
+        - name: (Check - CIS 3.4) - Mostrar bases de datos contenidas
+          ansible.builtin.debug:
+            msg: "Bases de datos contenidas detectadas: {{ contained_dbs | join(', ') if contained_dbs else 'Ninguna' }}"
+
+        # Inicializar variables para almacenar resultados
+        - name: (Check - CIS 3.4) - Inicializar variables para resultados
+          ansible.builtin.set_fact:
+            sql_auth_users_by_db: {}
+            databases_with_issues: []
+            sql_auth_users_count: 0
+            cis_3_4_compliant_initial: true # Asumimos conformidad hasta encontrar algún problema
+
+        # Verificar cada base de datos contenida
+        - name: (Check - CIS 3.4) - Verificar usuarios con autenticación SQL en cada base de datos contenida
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -d "{{ db_item }}"
+            -Q "{{ hardening_cis_3_4_check }}"
+            -h-1 -W
+          register: check_result
+          failed_when: false
+          changed_when: false
+          loop: "{{ contained_dbs }}"
+          loop_control:
+            loop_var: db_item
+            label: "{{ db_item }}"
+          vars:
+            hardening_cis_3_4_check: >-
+              SET NOCOUNT ON;
+              SELECT name AS DBUser
+              FROM sys.database_principals
+              WHERE name NOT IN ('dbo','Information_Schema','sys','guest')
+              AND type IN ('U','S','G')
+              AND authentication_type = 2;
+          when: contained_dbs | length > 0
+
+        - name: (Check - CIS 3.4) - Procesar resultados de cada base de datos
+          ansible.builtin.set_fact:
+            sql_auth_users_by_db:
+              "{{ sql_auth_users_by_db | default({}) | combine({check_item.db_item: check_item.stdout_lines
+              | reject('match', '^$') | list}) }}"
+            databases_with_issues:
+              "{{ databases_with_issues | default([]) + ([check_item.db_item] if check_item.stdout_lines
+              | reject('match', '^$') | list | length > 0 else []) }}"
+            sql_auth_users_count: "{{ (sql_auth_users_count | default(0) | int) + (check_item.stdout_lines | reject('match', '^$') | list | length) }}"
+          loop: "{{ check_result.results | default([]) }}"
+          loop_control:
+            loop_var: check_item
+            label: "{{ check_item.db_item }}"
+          when: contained_dbs | length > 0
+
+        - name: (Check - CIS 3.4) - Actualizar estado de conformidad
+          ansible.builtin.set_fact:
+            cis_3_4_compliant_initial: "{{ (sql_auth_users_count | default(0) | int) == 0 }}"
+            cis_3_4_needs_remediation: "{{ (sql_auth_users_count | default(0) | int) > 0 }}"
+
+        - name: (Check - CIS 3.4) - Mostrar bases de datos con usuarios de autenticación SQL
+          ansible.builtin.debug:
+            msg: "Bases de datos contenidas con usuarios de autenticación SQL: {{ databases_with_issues | join(', ') }}"
+          when: databases_with_issues | default([]) | length > 0
+
+        - name: (Check - CIS 3.4) - Mostrar detalle de usuarios con autenticación SQL
+          ansible.builtin.debug:
+            msg: "Base de datos {{ db_item }}: {{ sql_auth_users_by_db[db_item] | join(', ') }}"
+          loop: "{{ databases_with_issues | default([]) }}"
+          loop_control:
+            loop_var: db_item
+            label: "{{ db_item }}"
+          when: databases_with_issues | default([]) | length > 0
+
+    # No hay remediación automática para este control, solo notificación
+    - name: Fase 1 (Notification) - Notificar sobre usuarios con autenticación SQL
+      when: not cis_3_4_compliant_initial
+      block:
+        - name: (Notification - CIS 3.4) - Mostrar mensaje informativo
+          ansible.builtin.debug:
+            msg:
+              - "ADVERTENCIA: Se encontraron {{ sql_auth_users_count }} usuario(s)
+                con autenticación SQL en {{ databases_with_issues | length }} base(s) de datos contenida(s)."
+              - "Este control requiere remediación manual. Opciones recomendadas:"
+              - " - Convertir usuarios a autenticación de Windows"
+              - " - Migrar a bases de datos no contenidas si es posible"
+              - " - Implementar políticas adicionales de seguridad para estas cuentas"
+
+    # Establecer estado final igual al inicial (no hay remediación automática)
+    - name: Establecer variables para estado final (no hay remediación automática)
+      ansible.builtin.set_fact:
+        cis_3_4_compliant_final: "{{ cis_3_4_compliant_initial }}"
+        cis_3_4_was_remediated: false
+        final_sql_auth_users_by_db: "{{ sql_auth_users_by_db | default({}) }}"
+        final_databases_with_issues: "{{ databases_with_issues | default([]) }}"
+        final_sql_auth_users_count: "{{ sql_auth_users_count | default(0) }}"
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de autenticación SQL en bases de datos contenidas a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_3_4] }}"
+  vars:
+    instance_result_cis_3_4:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_3_4:
+        cis_id: "CIS 3.4"
+        parametro: "Autenticación SQL en Bases de Datos Contenidas"
+        initial_state:
+          contained_dbs: "{{ contained_dbs | default([]) }}"
+          databases_with_issues: "{{ databases_with_issues | default([]) }}"
+          sql_auth_users_by_db: "{{ sql_auth_users_by_db | default({}) }}"
+          sql_auth_users_count: "{{ sql_auth_users_count | default(0) | int }}"
+        final_state:
+          databases_with_issues: "{{ final_databases_with_issues | default([]) }}"
+          sql_auth_users_by_db: "{{ final_sql_auth_users_by_db | default({}) }}"
+          sql_auth_users_count: "{{ final_sql_auth_users_count | default(0) | int }}"
+        compliant_initial: "{{ cis_3_4_compliant_initial | default(true) }}"
+        compliant_final: "{{ cis_3_4_compliant_final | default(cis_3_4_compliant_initial) }}"
+        was_remediated: "{{ cis_3_4_was_remediated | default(false) }}"

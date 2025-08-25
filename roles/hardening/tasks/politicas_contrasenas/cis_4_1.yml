@@ -1,0 +1,102 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 4.1 - MUST_CHANGE para logins SQL (solo verificación) ===========
+- name: Fase 1 - Verificar MUST_CHANGE para logins SQL (CIS 4.1)
+  block:
+    - name: Fase 1 (Check) - Verificar opción MUST_CHANGE para logins SQL
+      block:
+        - name: (Check - CIS 4.1) - Capturar información de logins SQL
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_4_1_check }}"
+            -h-1
+          register: sql_logins_must_change_result
+          changed_when: false
+          vars:
+            hardening_cis_4_1_check: >-
+              SET NOCOUNT ON;
+              SELECT name, CAST(LOGINPROPERTY(log.name,
+              N'IsMustChange') AS bit) AS [MustChangePassword]
+              FROM sys.server_principals AS log
+              WHERE type = 'S'
+
+        - name: (Check - CIS 4.1) - Almacenar salida completa
+          ansible.builtin.set_fact:
+            must_change_output_full: "{{ sql_logins_must_change_result.stdout_lines }}"
+
+        - name: (Check - CIS 4.1) - Procesar resultado
+          ansible.builtin.set_fact:
+            logins_without_must_change: "{{ sql_logins_must_change_result.stdout_lines | select('match', '^[^\\s]+\\s+0$') | list }}"
+            logins_with_must_change: "{{ sql_logins_must_change_result.stdout_lines | select('match', '^[^\\s]+\\s+1$') | list }}"
+
+        - name: (Check - CIS 4.1) - Mostrar resultado
+          ansible.builtin.debug:
+            msg:
+              - "Logins SQL sin MUST_CHANGE activado: {{ logins_without_must_change | length }}"
+              - "Logins SQL con MUST_CHANGE activado: {{ logins_with_must_change | length }}"
+
+        # Extraer nombres de logins no conformes
+        - name: (Check - CIS 4.1) - Extraer nombres de logins no conformes
+          ansible.builtin.set_fact:
+            non_compliant_logins: "{{ logins_without_must_change | map('regex_replace', '^([^\\s]+)\\s+0$', '\\1') | list }}"
+
+        - name: (Check - CIS 4.1) - Mostrar logins no conformes
+          ansible.builtin.debug:
+            msg: "Logins no conformes: {{ non_compliant_logins }}"
+
+        # Verificar conformidad general (no logins sin MUST_CHANGE)
+        - name: (Check - CIS 4.1) - Verificar conformidad
+          ansible.builtin.set_fact:
+            cis_4_1_compliant_initial: "{{ logins_without_must_change | length == 0 }}"
+            cis_4_1_needs_remediation: "{{ logins_without_must_change | length > 0 }}"
+
+        # Mostrar mensaje de remediación manual requerida
+        - name: (Check - CIS 4.1) - Aviso de remediación manual requerida
+          ansible.builtin.debug:
+            msg: >-
+              Se encontraron {{ logins_without_must_change | length }} logins sin MUST_CHANGE activado.
+              Se recomienda activar esta opción manualmente para cada login usando:
+              ALTER LOGIN [login_name] WITH PASSWORD = '<nueva_contraseña>' MUST_CHANGE;
+          when: cis_4_1_needs_remediation
+
+# Agregar los resultados de esta instancia a la lista global (solo estado inicial, sin remediación)
+- name: Agregar resultados de MUST_CHANGE para logins SQL a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_4_1] }}"
+  vars:
+    instance_result_cis_4_1:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_4_1:
+        cis_id: "CIS 4.1"
+        parametro: "MUST_CHANGE para logins SQL"
+        initial_state:
+          output_full: "{{ must_change_output_full }}"
+          logins_without_must_change_count: "{{ logins_without_must_change | length }}"
+          logins_with_must_change_count: "{{ logins_with_must_change | length }}"
+          non_compliant_logins: "{{ non_compliant_logins }}"
+        final_state:
+          output_full: "{{ must_change_output_full }}"
+          logins_without_must_change_count: "{{ logins_without_must_change | length }}"
+          logins_with_must_change_count: "{{ logins_with_must_change | length }}"
+          non_compliant_logins: "{{ non_compliant_logins }}"
+          remediated_logins: []
+        was_remediated: false
+        compliant_initial: "{{ cis_4_1_compliant_initial }}"
+        compliant_final: "{{ cis_4_1_compliant_initial }}"
+        manual_remediation_required: "{{ cis_4_1_needs_remediation }}"

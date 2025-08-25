@@ -1,0 +1,230 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 3.9 - Grupos BUILTIN como SQL Logins ===========
+- name: Fase 1 - Grupos BUILTIN como SQL Logins (CIS 3.9)
+  block:
+    - name: Fase 1 (Check) - Verificar grupos BUILTIN como SQL Logins
+      block:
+        - name: (Check - CIS 3.9) - Capturar grupos BUILTIN
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_9_check }}"
+            -h-1 -W -s ","
+          register: builtin_logins_result
+          changed_when: false
+          vars:
+            hardening_cis_3_9_check: >-
+              SET NOCOUNT ON;
+              SELECT pr.[name], pe.[permission_name], pe.[state_desc]
+              FROM sys.server_principals pr
+              JOIN sys.server_permissions pe
+              ON pr.principal_id = pe.grantee_principal_id
+              WHERE pr.name like 'BUILTIN%';
+
+        - name: (Check - CIS 3.9) - Procesar resultado
+          ansible.builtin.set_fact:
+            builtin_logins_raw: "{{ builtin_logins_result.stdout_lines | reject('match', '^$') | list }}"
+
+        # Verificar caso especial para AWS RDS donde [BUILTIN\Administrators] es permitido
+        - name: (Check - CIS 3.9) - Verificar si estamos en entorno AWS RDS
+          ansible.builtin.set_fact:
+            is_aws_rds: false # Cambiar a true si se detecta AWS RDS
+
+        - name: (Check - CIS 3.9) - Filtrar logins aceptables en AWS RDS
+          ansible.builtin.set_fact:
+            filtered_builtin_logins: "{{ builtin_logins_raw | reject('match', 'BUILTIN.Administrators') | list }}"
+          when: is_aws_rds
+
+        - name: (Check - CIS 3.9) - Usar todos los logins BUILTIN si no es AWS RDS
+          ansible.builtin.set_fact:
+            filtered_builtin_logins: "{{ builtin_logins_raw }}"
+          when: not is_aws_rds
+
+        - name: (Check - CIS 3.9) - Mostrar resultado
+          ansible.builtin.debug:
+            msg:
+              - "Grupos BUILTIN encontrados como SQL Logins: {{ filtered_builtin_logins | length }}"
+              - "Logins BUILTIN: {{ filtered_builtin_logins }}"
+
+        # Si no hay logins BUILTIN (o solo está el permitido en AWS RDS), entonces es conforme
+        - name: (Check - CIS 3.9) - Verificar conformidad
+          ansible.builtin.set_fact:
+            cis_3_9_compliant_initial: "{{ filtered_builtin_logins | length == 0 }}"
+            cis_3_9_needs_remediation: "{{ filtered_builtin_logins | length > 0 }}"
+
+        # Extraer los nombres BUILTIN para remediar
+        - name: (Check - CIS 3.9) - Extraer nombres BUILTIN para remediar
+          ansible.builtin.set_fact:
+            builtin_logins_to_drop: "{{ builtin_logins_to_drop | default([]) + [current_item.split(',')[0]] }}"
+          loop: "{{ filtered_builtin_logins }}"
+          loop_control:
+            loop_var: current_item
+          when: filtered_builtin_logins | length > 0
+
+        - name: (Check - CIS 3.9) - Mostrar logins a eliminar
+          ansible.builtin.debug:
+            msg: "Logins BUILTIN a eliminar: {{ builtin_logins_to_drop | default([]) }}"
+          when: cis_3_9_needs_remediation
+
+        # Guardar detalles de permisos para reporte
+        - name: (Check - CIS 3.9) - Guardar detalles de permisos
+          ansible.builtin.set_fact:
+            builtin_permissions_details: []
+
+        - name: (Check - CIS 3.9) - Procesar detalles de cada login BUILTIN
+          ansible.builtin.set_fact:
+            builtin_permissions_details: "{{
+              builtin_permissions_details +
+              [{'name': current_item.split(',')[0], 'permission': current_item.split(',')[1], 'state': current_item.split(',')[2]}] }}"
+          loop: "{{ filtered_builtin_logins }}"
+          loop_control:
+            loop_var: current_item
+          when: filtered_builtin_logins | length > 0
+
+    # BLOQUE PARA MODO ASSESSMENT: Cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 3.9) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_filtered_builtin_logins: []
+            final_builtin_logins_to_drop: []
+            final_builtin_permissions_details: []
+            cis_3_9_compliant_final: true
+            cis_3_9_was_remediated: false
+            logins_removed: []
+
+    - name: Fase 1 (Remediation) - Remover grupos BUILTIN como SQL Logins
+      when: cis_3_9_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 3.9) - Ejecutar scripts de remediación
+          ansible.windows.win_shell: |
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_9_remediation }}"
+            -h-1
+          register: remediation_script_paths
+          loop_control:
+            loop_var: remediation_item
+          loop: "{{ builtin_logins_to_drop }}"
+          vars:
+            hardening_cis_3_9_remediation: >-
+              USE [master]; DROP LOGIN [{{ remediation_item }}]
+
+        # Verificar nuevamente para confirmar la remediación
+        - name: (Remediation - CIS 3.9) - Verificar después de remediación
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_9_check }}"
+            -h-1 -W -s ","
+          register: final_check_result
+          changed_when: false
+          vars:
+            hardening_cis_3_9_check: >-
+              SET NOCOUNT ON;
+              SELECT pr.[name], pe.[permission_name], pe.[state_desc]
+              FROM sys.server_principals pr
+              JOIN sys.server_permissions pe
+              ON pr.principal_id = pe.grantee_principal_id
+              WHERE pr.name like 'BUILTIN%';
+
+        - name: (Remediation - CIS 3.9) - Procesar resultado final
+          ansible.builtin.set_fact:
+            final_builtin_logins_raw: "{{ final_check_result.stdout_lines | reject('match', '^$') | list }}"
+
+        # Filtrar nuevamente para AWS RDS si es necesario
+        - name: (Remediation - CIS 3.9) - Filtrar logins aceptables en AWS RDS (final)
+          ansible.builtin.set_fact:
+            final_filtered_builtin_logins: "{{ final_builtin_logins_raw | reject('match', 'BUILTIN.Administrators') | list }}"
+          when: is_aws_rds
+
+        - name: (Remediation - CIS 3.9) - Usar todos los logins BUILTIN si no es AWS RDS (final)
+          ansible.builtin.set_fact:
+            final_filtered_builtin_logins: "{{ final_builtin_logins_raw }}"
+          when: not is_aws_rds
+
+        - name: (Remediation - CIS 3.9) - Mostrar resultado final
+          ansible.builtin.debug:
+            msg: "Grupos BUILTIN restantes después de remediación: {{ final_filtered_builtin_logins | length }}"
+
+        # Extraer los nombres BUILTIN finales
+        - name: (Remediation - CIS 3.9) - Extraer nombres BUILTIN finales
+          ansible.builtin.set_fact:
+            final_builtin_logins_to_drop: "{{ final_builtin_logins_to_drop | default([]) + [item.split(',')[0]] }}"
+          loop: "{{ final_filtered_builtin_logins }}"
+          when: final_filtered_builtin_logins | length > 0
+
+        # Guardar detalles finales para reporte
+        - name: (Remediation - CIS 3.9) - Guardar detalles finales
+          ansible.builtin.set_fact:
+            final_builtin_permissions_details: []
+
+        - name: (Remediation - CIS 3.9) - Procesar detalles finales
+          ansible.builtin.set_fact:
+            final_builtin_permissions_details: "{{
+              final_builtin_permissions_details +
+              [{'name': remediation_item.split(',')[0],
+              'permission': remediation_item.split(',')[1],
+              'state': remediation_item.split(',')[2]}] }}"
+          loop: "{{ final_filtered_builtin_logins }}"
+          loop_control:
+            loop_var: remediation_item
+          when: final_filtered_builtin_logins | length > 0
+
+        - name: (Remediation - CIS 3.9) - Establecer estado final
+          ansible.builtin.set_fact:
+            cis_3_9_compliant_final: "{{ final_filtered_builtin_logins | length == 0 }}"
+            cis_3_9_was_remediated: true
+            logins_removed: "{{ builtin_logins_to_drop | difference(final_builtin_logins_to_drop | default([])) }}"
+
+    # Cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_3_9_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 3.9) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_filtered_builtin_logins: []
+            final_builtin_logins_to_drop: []
+            final_builtin_permissions_details: []
+            cis_3_9_compliant_final: true
+            cis_3_9_was_remediated: false
+            logins_removed: []
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de Grupos BUILTIN a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_3_9] }}"
+  vars:
+    instance_result_cis_3_9:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_3_9:
+        cis_id: "CIS 3.9"
+        parametro: "Grupos BUILTIN como SQL Logins"
+        initial_state:
+          login_count: "{{ filtered_builtin_logins | length }}"
+          logins_list: "{{ builtin_logins_to_drop | default([]) }}"
+          permissions_details: "{{ builtin_permissions_details | default([]) }}"
+          is_aws_rds: "{{ is_aws_rds }}"
+        final_state:
+          login_count: "{{ final_filtered_builtin_logins | default([]) | length }}"
+          logins_list: "{{ final_builtin_logins_to_drop | default([]) }}"
+          permissions_details: "{{ final_builtin_permissions_details | default([]) }}"
+          logins_removed: "{{ logins_removed | default([]) }}"
+        compliant_initial: "{{ cis_3_9_compliant_initial }}"
+        compliant_final: "{{ cis_3_9_compliant_final }}"
+        was_remediated: "{{ cis_3_9_was_remediated | default(false) }}"

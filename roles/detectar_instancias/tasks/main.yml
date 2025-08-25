@@ -1,0 +1,102 @@
+---
+# tasks file for roles/detectar_instancias (versión limpia)
+
+- name: Detectar instancias SQL Server en el servidor
+  ansible.windows.win_shell: |
+    [System.Reflection.Assembly]::LoadWithPartialName('Microsoft.SqlServer.SqlWmiManagement') | Out-Null
+    $wmi = New-Object 'Microsoft.SqlServer.Management.Smo.Wmi.ManagedComputer' $env:COMPUTERNAME
+    $wmi.ServerInstances | Select-Object -ExpandProperty Name
+  register: sql_instances_result
+  changed_when: false
+
+# Almacenar todas las instancias detectadas (antes de cualquier filtro)
+- name: Almacenar todas las instancias detectadas (raw)
+  ansible.builtin.set_fact:
+    sql_instances_raw: "{{ sql_instances_result.stdout_lines | default([]) }}"
+
+# Normalizar instancias detectadas (todo a mayúsculas para SQL Server)
+- name: Normalizar instancias detectadas (mayúsculas)
+  ansible.builtin.set_fact:
+    sql_instances_normalized: "{{ sql_instances_raw | map('upper') | list }}"
+  tags: always
+
+# Normalizar instancias excluidas manualmente (todo a mayúsculas para SQL Server)
+- name: Normalizar instancias excluidas manualmente (mayúsculas)
+  ansible.builtin.set_fact:
+    excluded_instances_normalized: "{{ excluded_instances | map('upper') | list }}"
+  tags: always
+
+# Detectar versión de cada instancia para filtrado
+- name: Detectar versión de SQL Server para cada instancia
+  ansible.windows.win_shell: |
+    {% if item == 'MSSQLSERVER' %}
+    sqlcmd -S localhost -E -Q "SELECT SERVERPROPERTY('ProductVersion') as version" -h-1 -W -s ","
+    {% else %}
+    sqlcmd -S "localhost\{{ item }}" -E -Q "SELECT SERVERPROPERTY('ProductVersion') as version" -h-1 -W -s ","
+    {% endif %}
+  register: sql_versions_detection
+  loop: "{{ sql_instances_raw }}"
+  failed_when: false  # No fallar si una instancia no responde
+  changed_when: false
+
+# Procesar versiones usando un enfoque simple con set_fact por instancia
+- name: Procesar versión para cada instancia individualmente
+  ansible.builtin.set_fact:
+    instance_versions: >-
+      {{
+        instance_versions | default({}) | combine({
+          item.item:
+            'unknown' if not item.stdout_lines or item.stdout_lines | length == 0
+            else
+              '2022' if item.stdout_lines[0].startswith('16.')
+              else '2019' if item.stdout_lines[0].startswith('15.')
+              else '2017' if item.stdout_lines[0].startswith('14.')
+              else '2016' if item.stdout_lines[0].startswith('13.')
+              else '2014' if item.stdout_lines[0].startswith('12.')
+              else '2012' if item.stdout_lines[0].startswith('11.')
+              else '2008' if item.stdout_lines[0].startswith('10.')
+              else 'unknown'
+        })
+      }}
+  loop: "{{ sql_versions_detection.results }}"
+
+# Filtrar instancias por versión compatible (solo SQL Server 2022 por defecto)
+- name: Filtrar instancias por versión SQL Server
+  ansible.builtin.set_fact:
+    sql_instances_version_compatible: >-
+      {{
+        instance_versions | dict2items |
+        selectattr('value', 'in', sql_target_versions | default(['2022'])) |
+        map(attribute='key') | list
+      }}
+
+# Crear lista de instancias excluidas por versión
+- name: Identificar instancias excluidas por versión
+  ansible.builtin.set_fact:
+    excluded_by_version: >-
+      {{
+        instance_versions | dict2items |
+        rejectattr('value', 'in', sql_target_versions | default(['2022'])) |
+        map(attribute='key') | list
+      }}
+
+# Aplicar filtro de exclusiones manuales a las instancias compatibles por versión
+- name: Aplicar exclusiones manuales a instancias compatibles por versión
+  ansible.builtin.set_fact:
+    sql_instances_temp: "{{ sql_instances_version_compatible | zip(sql_instances_version_compatible | map('upper')) |
+      rejectattr(1, 'in', excluded_instances_normalized) | map(attribute=0) | list }}"
+
+# Lista final de instancias a procesar
+- name: Establecer lista final de instancias a procesar
+  ansible.builtin.set_fact:
+    sql_instances: "{{ sql_instances_temp }}"
+
+# Crear lista consolidada de todas las exclusiones
+- name: Consolidar todas las exclusiones
+  ansible.builtin.set_fact:
+    all_excluded_instances: "{{ (excluded_instances | intersect(sql_instances_raw)) + excluded_by_version }}"
+
+# Verificar si hay instancias SQL en ejecución y compatibles
+- name: Verificar si hay instancias SQL compatibles
+  ansible.builtin.set_fact:
+    sql_instances_found: "{{ sql_instances | length > 0 }}"

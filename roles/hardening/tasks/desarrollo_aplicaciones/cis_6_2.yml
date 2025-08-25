@@ -1,0 +1,308 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 6.2 - CLR Assembly Permission Set ===========
+- name: Fase 1 - CLR Assembly Permission Set (CIS 6.2)
+  block:
+    - name: Fase 1 (Check) - Obtener bases de datos para verificar
+      block:
+        - name: (Check - CIS 6.2) - Obtener lista de bases de datos a verificar
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_2_9_dbs }}"
+            -h-1 -W -s ","
+          register: databases_result
+          changed_when: false
+          vars:
+            hardening_cis_2_9_dbs: >-
+              SET NOCOUNT ON;
+              SELECT name FROM sys.databases WHERE state = 0
+              AND database_id > 4;
+
+        - name: (Check - CIS 6.2) - Procesar lista de bases de datos
+          ansible.builtin.set_fact:
+            databases_to_check: "{{ databases_result.stdout_lines }}"
+
+        - name: (Check - CIS 6.2) - Mostrar bases de datos a verificar
+          ansible.builtin.debug:
+            msg: "Bases de datos a verificar para ensamblados CLR: {{ databases_to_check }}"
+
+        # Inicializar variables para almacenar resultados
+        - name: (Check - CIS 6.2) - Inicializar variables para resultados
+          ansible.builtin.set_fact:
+            assemblies_details: []
+            assemblies_with_issues: []
+            cis_6_2_compliant_initial: true # Se asume conformidad hasta encontrar algún problema
+
+        # Verificar cada base de datos
+        - name: (Check - CIS 6.2) - Verificar ensamblados CLR en cada base de datos
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -d "{{ database_item }}"
+            -Q "{{ hardening_cis_6_2_check }}"
+            -h-1 -W -s ","
+          register: check_result
+          failed_when: false
+          changed_when: false
+          loop: "{{ databases_to_check }}"
+          loop_control:
+            loop_var: database_item
+            label: "{{ database_item }}"
+          vars:
+            hardening_cis_6_2_check: >-
+              SET NOCOUNT ON;
+              SELECT DB_NAME() as database_name, name, permission_set_desc
+              FROM sys.assemblies
+              WHERE is_user_defined = 1;
+
+        # Procesar resultados de cada base de datos que tiene ensamblados
+        - name: (Check - CIS 6.2) - Procesar resultados de cada base de datos con ensamblados
+          ansible.builtin.set_fact:
+            current_db_assemblies: "{{ result_item.stdout_lines }}"
+            current_db_assemblies_details: []
+          loop: "{{ check_result.results }}"
+          loop_control:
+            loop_var: result_item
+            label: "{{ result_item.database_item }}"
+          when: result_item.stdout_lines | length > 0
+
+        # Convertir cada línea de resultado a formato estructurado
+        - name: (Check - CIS 6.2) - Convertir resultados a formato estructurado
+          ansible.builtin.set_fact:
+            current_db_assemblies_details: >-
+              {{
+                current_db_assemblies_details | default([]) +
+                [{
+                  'database': assembly_line.split(',')[0],
+                  'assembly': assembly_line.split(',')[1],
+                  'permission': assembly_line.split(',')[2]
+                }]
+              }}
+            assemblies_with_issues: >-
+              {{
+                assemblies_with_issues | default([]) +
+                ([{
+                  'database': assembly_line.split(',')[0],
+                  'assembly': assembly_line.split(',')[1],
+                  'permission': assembly_line.split(',')[2]
+                }] if assembly_line.split(',')[2] != 'SAFE_ACCESS' else [])
+              }}
+          loop: "{{ current_db_assemblies | default([]) }}"
+          loop_control:
+            loop_var: assembly_line
+          when: current_db_assemblies is defined and current_db_assemblies | length > 0
+
+        # Actualizar lista completa de ensamblados
+        - name: (Check - CIS 6.2) - Actualizar lista completa de ensamblados
+          ansible.builtin.set_fact:
+            assemblies_details: "{{ assemblies_details | default([]) + current_db_assemblies_details | default([]) }}"
+          when: current_db_assemblies_details is defined and current_db_assemblies_details | length > 0
+
+        # Determinar estado de conformidad
+        - name: (Check - CIS 6.2) - Actualizar estado de conformidad
+          ansible.builtin.set_fact:
+            cis_6_2_compliant_initial: "{{ (assemblies_with_issues | default([])) | length == 0 }}"
+            cis_6_2_needs_remediation: "{{ (assemblies_with_issues | default([])) | length > 0 }}"
+            assemblies_count: "{{ (assemblies_details | default([])) | length }}"
+
+        - name: (Check - CIS 6.2) - Mostrar resultado de verificación
+          ansible.builtin.debug:
+            msg:
+              - "Ensamblados CLR encontrados: {{ assemblies_count | default(0) }}"
+              - "Ensamblados con permisos incorrectos: {{ (assemblies_with_issues | default([])) | length }}"
+              - "Cumplimiento inicial: {{ cis_6_2_compliant_initial }}"
+
+        - name: (Check - CIS 6.2) - Guardar salida completa para reporte
+          ansible.builtin.set_fact:
+            assemblies_check_output: "{{ check_result.results }}"
+
+    # BLOQUE PARA MODO ASSESSMENT: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 6.2) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_assemblies_details: "{{ assemblies_details | default([]) }}"
+            final_assemblies_with_issues: []
+            cis_6_2_compliant_final: "{{ cis_6_2_compliant_initial }}"
+            cis_6_2_was_remediated: false
+            assemblies_remediated: []
+            remediation_failed: []
+            assemblies_final_check_output: "{{ assemblies_check_output }}"
+
+    # Remediación de ensamblados con permisos incorrectos
+    - name: Fase 1 (Remediation) - Remediar ensamblados CLR con permisos incorrectos
+      when: cis_6_2_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: Inicializar lista de ensamblados remediados
+          ansible.builtin.set_fact:
+            assemblies_remediated: []
+            remediation_failed: []
+
+        # Ejecutar remediación directamente para cada ensamblado con problema
+        - name: (Remediation - CIS 6.2) - Ejecutar remediación para cada ensamblado con problema
+          ansible.windows.win_shell: |
+            sqlcmd {{ sql_connection }} -Q "
+            USE [{{ assembly_item.database }}];
+            ALTER ASSEMBLY [{{ assembly_item.assembly }}] WITH PERMISSION_SET = SAFE;
+            " -h-1
+          register: remediation_results
+          failed_when: false
+          loop: "{{ assemblies_with_issues }}"
+          loop_control:
+            loop_var: assembly_item
+            label: "DB: {{ assembly_item.database }} - Ensamblado: {{ assembly_item.assembly }}"
+
+        # Procesar resultados de remediación
+        - name: (Remediation - CIS 6.2) - Procesar resultados de remediación
+          ansible.builtin.set_fact:
+            assemblies_remediated: >-
+              {{
+                assemblies_remediated | default([]) +
+                ([{
+                  'database': assemblies_with_issues[remedy_idx].database,
+                  'assembly': assemblies_with_issues[remedy_idx].assembly
+                }] if remedy_result.rc == 0 else [])
+              }}
+            remediation_failed: >-
+              {{
+                remediation_failed | default([]) +
+                ([{
+                  'database': assemblies_with_issues[remedy_idx].database,
+                  'assembly': assemblies_with_issues[remedy_idx].assembly,
+                  'error': remedy_result.stderr
+                }] if remedy_result.rc != 0 else [])
+              }}
+          loop: "{{ remediation_results.results }}"
+          loop_control:
+            loop_var: remedy_result
+            index_var: remedy_idx
+            label: "DB: {{ assemblies_with_issues[remedy_idx].database }} - Ensamblado: {{ assemblies_with_issues[remedy_idx].assembly }}"
+
+        # Verificar nuevamente después de la remediación
+        - name: (Remediation - CIS 6.2) - Verificar ensamblados CLR después de remediación
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -d "{{ db_item.database }}"
+            -Q "{{ hardening_cis_6_2_check }}"
+            -h-1 -W -s ","
+          register: final_check_result
+          failed_when: false
+          loop: "{{ assemblies_with_issues | unique(attribute='database') }}"
+          loop_control:
+            loop_var: db_item
+            label: "{{ db_item.database }}"
+          changed_when: false
+          vars:
+            hardening_cis_6_2_check: >-
+              SET NOCOUNT ON;
+              SELECT DB_NAME() as database_name, name, permission_set_desc
+              FROM sys.assemblies
+              WHERE is_user_defined = 1;
+
+        # Procesamiento de resultados finales
+        - name: (Remediation - CIS 6.2) - Inicializar variables para resultados finales
+          ansible.builtin.set_fact:
+            final_assemblies_details: []
+            final_assemblies_with_issues: []
+
+        # Procesar cada base de datos verificada después de remediación
+        - name: (Remediation - CIS 6.2) - Procesar resultados finales por base de datos
+          ansible.builtin.set_fact:
+            current_final_assemblies: "{{ final_result_item.stdout_lines }}"
+          loop: "{{ final_check_result.results }}"
+          loop_control:
+            loop_var: final_result_item
+            label: "{{ final_result_item.db_item.database }}"
+          when: final_result_item.stdout_lines | length > 0
+
+        # Convertir resultados finales a formato estructurado
+        - name: (Remediation - CIS 6.2) - Convertir resultados finales a formato estructurado
+          ansible.builtin.set_fact:
+            final_assemblies_details: >-
+              {{
+                final_assemblies_details | default([]) +
+                [{
+                  'database': final_assembly_line.split(',')[0],
+                  'assembly': final_assembly_line.split(',')[1],
+                  'permission': final_assembly_line.split(',')[2]
+                }]
+              }}
+            final_assemblies_with_issues: >-
+              {{
+                final_assemblies_with_issues | default([]) +
+                ([{
+                  'database': final_assembly_line.split(',')[0],
+                  'assembly': final_assembly_line.split(',')[1],
+                  'permission': final_assembly_line.split(',')[2]
+                }] if final_assembly_line.split(',')[2] != 'SAFE_ACCESS' else [])
+              }}
+          loop: "{{ current_final_assemblies | default([]) }}"
+          loop_control:
+            loop_var: final_assembly_line
+          when: current_final_assemblies is defined and current_final_assemblies | length > 0
+
+        # Estado final de conformidad
+        - name: (Remediation - CIS 6.2) - Establecer estado final de conformidad
+          ansible.builtin.set_fact:
+            cis_6_2_compliant_final: "{{ (final_assemblies_with_issues | default([])) | length == 0 }}"
+            cis_6_2_was_remediated: true
+
+        - name: (Remediation - CIS 6.2) - Guardar salida completa final para reporte
+          ansible.builtin.set_fact:
+            assemblies_final_check_output: "{{ final_check_result.results }}"
+
+    # BLOQUE: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_6_2_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 6.2) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_assemblies_details: "{{ assemblies_details | default([]) }}"
+            final_assemblies_with_issues: []
+            cis_6_2_compliant_final: "{{ cis_6_2_compliant_initial }}"
+            cis_6_2_was_remediated: false
+            assemblies_remediated: []
+            remediation_failed: []
+            assemblies_final_check_output: "{{ assemblies_check_output }}"
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de CLR Assembly Permission Set a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_6_2] }}"
+  vars:
+    instance_result_cis_6_2:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_6_2:
+        cis_id: "CIS 6.2"
+        parametro: "CLR Assembly Permission Set"
+        initial_state:
+          databases_checked: "{{ databases_to_check | default([]) }}"
+          assemblies_count: "{{ assemblies_count | default(0) }}"
+          assemblies_details: "{{ assemblies_details | default([]) }}"
+          assemblies_with_issues: "{{ assemblies_with_issues | default([]) }}"
+          check_output: "{{ assemblies_check_output | default([]) }}"
+        final_state:
+          assemblies_details: "{{ final_assemblies_details | default([]) }}"
+          assemblies_with_issues: "{{ final_assemblies_with_issues | default([]) }}"
+          assemblies_remediated: "{{ assemblies_remediated | default([]) }}"
+          remediation_failed: "{{ remediation_failed | default([]) }}"
+          check_output: "{{ assemblies_final_check_output | default(assemblies_check_output) }}"
+        compliant_initial: "{{ cis_6_2_compliant_initial | default(true) }}"
+        compliant_final: "{{ cis_6_2_compliant_final | default(cis_6_2_compliant_initial) }}"
+        was_remediated: "{{ cis_6_2_was_remediated | default(false) }}"

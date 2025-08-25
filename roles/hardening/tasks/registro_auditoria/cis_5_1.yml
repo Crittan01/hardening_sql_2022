@@ -1,0 +1,224 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 5.1 - Número máximo de archivos de registro de errores ===========
+- name: Fase 1 - Verificar número máximo de archivos de registro de errores (CIS 5.1)
+  block:
+    - name: Fase 1 (Check) - Preparar configuración dinámica de registro
+      block:
+        # Obtener versión SQL Server para construir la ruta correcta del registro
+        - name: (Check - CIS 5.1) - Obtener versión de SQL Server para la instancia actual
+          ansible.builtin.set_fact:
+            current_instance_version: "{{ instance_versions[hardening_current_instance] }}"
+
+        # Mapear versión SQL a número de versión del registro
+        - name: (Check - CIS 5.1) - Mapear versión SQL a número de registro
+          ansible.builtin.set_fact:
+            sql_version_number: >-
+              {% if current_instance_version == '2022' %}16
+              {% elif current_instance_version == '2019' %}15
+              {% elif current_instance_version == '2017' %}14
+              {% elif current_instance_version == '2016' %}13
+              {% elif current_instance_version == '2014' %}12
+              {% elif current_instance_version == '2012' %}11
+              {% else %}16{% endif %}
+
+        # Construir la ruta del registro específica para esta instancia
+        - name: (Check - CIS 5.1) - Construir ruta del registro para la instancia
+          ansible.builtin.set_fact:
+            registry_path: "Software\\Microsoft\\Microsoft SQL Server\\MSSQL{{ sql_version_number | trim }}.{{ hardening_current_instance }}\\MSSQLServer"
+
+        - name: (Check - CIS 5.1) - Mostrar información de configuración de registro
+          ansible.builtin.debug:
+            msg:
+              - "Instancia: {{ hardening_current_instance }}"
+              - "Versión SQL Server: {{ current_instance_version }}"
+              - "Número de versión de registro: {{ sql_version_number | trim }}"
+              - "Ruta de registro: {{ registry_path }}"
+
+    - name: Fase 1 (Check) - Verificar configuración actual
+      block:
+        - name: (Check - CIS 5.1) - Verificar número de archivos de registro de errores
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_5_1_check }}"
+            -h-1 -W
+          register: error_logs_check_result
+          changed_when: false
+          vars:
+            hardening_cis_5_1_check: >-
+              SET NOCOUNT ON;
+              DECLARE @NumErrorLogs int;
+              EXEC master.sys.xp_instance_regread
+              N'HKEY_LOCAL_MACHINE',
+              N'Software\\Microsoft\\Microsoft SQL Server\\MSSQL{{ sql_version_number | trim }}.{{ hardening_current_instance }}\\MSSQLServer',
+              N'NumErrorLogs', @NumErrorLogs OUTPUT;
+              SELECT ISNULL(@NumErrorLogs, -1) AS [NumberOfLogFiles];
+
+        - name: (Check - CIS 5.1) - DEBUG - Mostrar salida completa
+          ansible.builtin.debug:
+            var: error_logs_check_result.stdout_lines
+            verbosity: 1
+
+        # Extraer valor de forma simple (sin filtros complejos)
+        - name: (Check - CIS 5.1) - Extraer número de archivos de registro
+          ansible.builtin.set_fact:
+            current_num_error_logs: "{{ error_logs_check_result.stdout_lines | first | int }}"
+
+        - name: (Check - CIS 5.1) - Mostrar resultado
+          ansible.builtin.debug:
+            msg:
+              - "Ruta de registro utilizada: {{ registry_path }}"
+              - "Número actual de archivos de registro de errores: {{ current_num_error_logs }}"
+              - "Valor mínimo requerido: 12"
+              - "Nota: -1 indica que no está configurado (usa valor predeterminado de 6)"
+
+        # Verificar si se requiere remediación
+        - name: (Check - CIS 5.1) - Evaluar cumplimiento
+          ansible.builtin.set_fact:
+            cis_5_1_compliant_initial: "{{ (current_num_error_logs | int) >= 12 }}"
+            cis_5_1_needs_remediation: "{{ (current_num_error_logs | int) < 12 }}"
+
+    # BLOQUE PARA MODO ASSESSMENT: cuando no se requiere remediación
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 5.1) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_num_error_logs: "{{ current_num_error_logs | int }}"
+            cis_5_1_compliant_final: "{{ cis_5_1_compliant_initial }}"
+            cis_5_1_was_remediated: false
+            final_registry_path: "{{ registry_path }}"
+
+    # Fase de remediación
+    - name: Fase 1 (Remediation) - Ajustar número de archivos de registro de errores
+      when: cis_5_1_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 5.1) - Establecer número de archivos de registro a 12
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_5_1_remediation }}"
+          register: error_logs_remediation_result
+          vars:
+            hardening_cis_5_1_remediation: >-
+              SET NOCOUNT ON;
+              EXEC master.sys.xp_instance_regwrite
+              N'HKEY_LOCAL_MACHINE',
+              N'Software\\Microsoft\\Microsoft SQL Server\\MSSQL{{ sql_version_number | trim }}.{{ hardening_current_instance }}\\MSSQLServer',
+              N'NumErrorLogs',
+              REG_DWORD,
+              12;
+
+        - name: (Remediation - CIS 5.1) - Mostrar resultado de remediación
+          ansible.builtin.debug:
+            msg:
+              - "Comando ejecutado exitosamente"
+              - "Ruta de registro utilizada: {{ registry_path }}"
+              - "Valor establecido: 12"
+          when: error_logs_remediation_result.rc == 0
+
+        # Verificar nuevamente para confirmar la remediación
+        - name: (Remediation - CIS 5.1) - Verificar configuración después de la remediación
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_5_1_check }}"
+            -h-1 -W
+          register: error_logs_verification_result
+          changed_when: false
+          vars:
+            hardening_cis_5_1_check: >-
+              SET NOCOUNT ON;
+              DECLARE @NumErrorLogs int;
+              EXEC master.sys.xp_instance_regread
+              N'HKEY_LOCAL_MACHINE',
+              N'Software\\Microsoft\\Microsoft SQL Server\\MSSQL{{ sql_version_number | trim }}.{{ hardening_current_instance }}\\MSSQLServer',
+              N'NumErrorLogs', @NumErrorLogs OUTPUT;
+              SELECT ISNULL(@NumErrorLogs, -1) AS [NumberOfLogFiles];
+
+        - name: (Remediation - CIS 5.1) - Debug salida de verificación
+          ansible.builtin.debug:
+            var: error_logs_verification_result.stdout_lines
+            verbosity: 1
+
+        # Extraer resultado final de forma simple
+        - name: (Remediation - CIS 5.1) - Extraer número final de archivos de registro
+          ansible.builtin.set_fact:
+            final_num_error_logs: "{{ error_logs_verification_result.stdout_lines | first | int }}"
+            cis_5_1_compliant_final: "{{ (error_logs_verification_result.stdout_lines | first | int) >= 12 }}"
+            cis_5_1_was_remediated: true
+            final_registry_path: "{{ registry_path }}"
+
+        - name: (Remediation - CIS 5.1) - Mostrar resultado final
+          ansible.builtin.debug:
+            msg:
+              - "Número final de archivos de registro de errores: {{ final_num_error_logs }}"
+              - "Remediación exitosa: {{ cis_5_1_compliant_final }}"
+              - "Ruta de registro utilizada: {{ final_registry_path }}"
+
+    # BLOQUE: cuando no se requiere remediación
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_5_1_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 5.1) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_num_error_logs: "{{ current_num_error_logs | int }}"
+            cis_5_1_compliant_final: "{{ cis_5_1_compliant_initial }}"
+            cis_5_1_was_remediated: false
+            final_registry_path: "{{ registry_path }}"
+
+# Agregar los resultados a la lista global
+- name: Agregar resultados de archivos de registro de errores a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_5_1] }}"
+  vars:
+    instance_result_cis_5_1:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_5_1:
+        cis_id: "CIS 5.1"
+        parametro: "Número máximo de archivos de registro de errores"
+        description: "Asegúrese de que el número máximo de archivos de registro de errores es mayor o igual a 12."
+        initial_value: "{{ current_num_error_logs | int }}"
+        final_value: "{{ final_num_error_logs | int }}"
+        minimum_required: 12
+        sql_version: "{{ current_instance_version }}"
+        version_number: "{{ sql_version_number | trim }}"
+        registry_path: "{{ final_registry_path | default(registry_path) }}"
+        verificacion: >-
+          SET NOCOUNT ON;
+          DECLARE @NumErrorLogs int;
+          EXEC master.sys.xp_instance_regread
+          N'HKEY_LOCAL_MACHINE',
+          N'{{ final_registry_path | default(registry_path) }}',
+          N'NumErrorLogs', @NumErrorLogs OUTPUT;
+          SELECT ISNULL(@NumErrorLogs, -1) AS [NumberOfLogFiles];
+        implementacion: >-
+          SET NOCOUNT ON;
+          EXEC master.sys.xp_instance_regwrite
+          N'HKEY_LOCAL_MACHINE',
+          N'{{ final_registry_path | default(registry_path) }}',
+          N'NumErrorLogs',
+          REG_DWORD,
+          12;
+        nota: >-
+          Los archivos de registro de errores de SQL Server deben protegerse contra pérdidas.
+          Una vez alcanzado el número máximo de registros, el archivo más antiguo se elimina
+          cada vez que se reinicia SQL Server o se ejecuta sp_cycle_errorlog.
+          Ruta específica de registro: {{ final_registry_path | default(registry_path) }}
+        compliant_initial: "{{ cis_5_1_compliant_initial | default(false) }}"
+        compliant_final: "{{ cis_5_1_compliant_final | default(false) }}"
+        was_remediated: "{{ cis_5_1_was_remediated | default(false) }}"

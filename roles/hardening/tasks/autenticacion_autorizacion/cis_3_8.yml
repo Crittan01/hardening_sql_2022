@@ -1,0 +1,223 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 3.8 - Permisos del rol public ===========
+- name: Fase 1 - Permisos del rol public (CIS 3.8)
+  block:
+    - name: Fase 1 (Check) - Verificar permisos adicionales del rol public
+      block:
+        - name: (Check - CIS 3.8) - Capturar permisos adicionales del rol public
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_8_check }}"
+            -h-1 -W -s ","
+          register: public_role_permissions_result
+          changed_when: false
+          vars:
+            hardening_cis_3_8_check: >-
+              SET NOCOUNT ON;
+              SELECT *
+              FROM master.sys.server_permissions
+              WHERE (grantee_principal_id =
+              SUSER_SID(N'public') and state_desc LIKE
+              'GRANT%')
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'VIEW ANY DATABASE'
+              and class_desc = 'SERVER')
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'CONNECT' and
+              class_desc = 'ENDPOINT' and major_id = 2)
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'CONNECT' and
+              class_desc = 'ENDPOINT' and major_id = 3)
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'CONNECT' and
+              class_desc = 'ENDPOINT' and major_id = 4)
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'CONNECT' and
+              class_desc = 'ENDPOINT' and major_id = 5);
+
+        - name: (Check - CIS 3.8) - Procesar resultado
+          ansible.builtin.set_fact:
+            public_role_permissions_raw: "{{ public_role_permissions_result.stdout_lines | reject('match', '^$') | list }}"
+
+        - name: (Check - CIS 3.8) - Mostrar resultado
+          ansible.builtin.debug:
+            msg: "Permisos adicionales encontrados para el rol public: {{ public_role_permissions_raw | length }}"
+
+        # Si la consulta no devuelve filas, entonces es conforme
+        - name: (Check - CIS 3.8) - Verificar conformidad
+          ansible.builtin.set_fact:
+            cis_3_8_compliant_initial: "{{ public_role_permissions_raw | length == 0 }}"
+            cis_3_8_needs_remediation: "{{ public_role_permissions_raw | length > 0 }}"
+
+        # Extraer los permission_name de los resultados para remediar
+        - name: (Check - CIS 3.8) - Extraer permission_name para remediar
+          ansible.builtin.set_fact:
+            permissions_to_revoke: "{{ permissions_to_revoke | default([]) + [perm_name.split(',')[7]] }}"
+          loop: "{{ public_role_permissions_raw }}"
+          loop_control:
+            loop_var: perm_name
+          when: public_role_permissions_raw | length > 0
+
+        - name: (Check - CIS 3.8) - Mostrar permission_name a revocar
+          ansible.builtin.debug:
+            msg: "Permisos a revocar: {{ permissions_to_revoke | default([]) }}"
+          when: cis_3_8_needs_remediation
+
+        # Guardar registro detallado de permisos para reporte
+        - name: (Check - CIS 3.8) - Guardar detalles de permisos
+          ansible.builtin.set_fact:
+            public_permissions_details: []
+
+        - name: (Check - CIS 3.8) - Procesar detalles de cada permiso
+          ansible.builtin.set_fact:
+            public_permissions_details:
+              class: "{{ detail_name.split(',')[0] }}"
+              class_desc: "{{ detail_name.split(',')[1] }}"
+              major_id: "{{ detail_name.split(',')[2] }}"
+              minor_id: "{{ detail_name.split(',')[3] }}"
+              grantee_principal_id: "{{ detail_name.split(',')[4] }}"
+              grantor_principal_id: "{{ detail_name.split(',')[5] }}"
+              type: "{{ detail_name.split(',')[6] }}"
+              permission_name: "{{ detail_name.split(',')[7] }}"
+              state: "{{ detail_name.split(',')[8] }}"
+              state_desc: "{{ detail_name.split(',')[9] }}"
+          loop: "{{ public_role_permissions_raw }}"
+          loop_control:
+            loop_var: detail_name
+          when: public_role_permissions_raw | length > 0
+
+    # BLOQUE PARA MODO ASSESSMENT: Cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 3.8) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_public_role_permissions: []
+            final_permissions_details: []
+            cis_3_8_compliant_final: true
+            cis_3_8_was_remediated: false
+            permissions_revoked: []
+
+    - name: Fase 1 (Remediation) - Revocar permisos adicionales
+      when: cis_3_8_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 3.8) - Ejecutar scripts de remediación
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_8_remediation }}"
+            -h-1
+          loop: "{{ permissions_to_revoke }}"
+          loop_control:
+            loop_var: revoke_item
+          register: remediation_results
+          vars:
+            hardening_cis_3_8_remediation: >-
+              USE [master]
+              REVOKE {{ revoke_item }} FROM public;
+
+        # Verificar nuevamente para confirmar la remediación
+        - name: (Remediation - CIS 3.8) - Verificar permisos después de remediación
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -i "{{ hardening_cis_3_8_check }}"
+            -h-1 -W -s ","
+          register: final_check_result
+          changed_when: false
+          vars:
+            hardening_cis_3_8_check: >-
+              SET NOCOUNT ON;
+              SELECT *
+              FROM master.sys.server_permissions
+              WHERE (grantee_principal_id =
+              SUSER_SID(N'public') and state_desc LIKE
+              'GRANT%')
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'VIEW ANY DATABASE'
+              and class_desc = 'SERVER')
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'CONNECT' and
+              class_desc = 'ENDPOINT' and major_id = 2)
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'CONNECT' and
+              class_desc = 'ENDPOINT' and major_id = 3)
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'CONNECT' and
+              class_desc = 'ENDPOINT' and major_id = 4)
+              AND NOT (state_desc = 'GRANT' and
+              [permission_name] = 'CONNECT' and
+              class_desc = 'ENDPOINT' and major_id = 5);
+
+        - name: (Remediation - CIS 3.8) - Procesar resultado final
+          ansible.builtin.set_fact:
+            final_public_role_permissions: "{{ final_check_result.stdout_lines | reject('match', '^$') | list }}"
+
+        - name: (Remediation - CIS 3.8) - Mostrar resultado final
+          ansible.builtin.debug:
+            msg: "Permisos adicionales después de remediación: {{ final_public_role_permissions | length }}"
+
+        # Guardar detalles de permisos finales para reporte
+        - name: (Remediation - CIS 3.8) - Guardar detalles de permisos finales
+          ansible.builtin.set_fact:
+            final_permissions_details: []
+
+        - name: (Remediation - CIS 3.8) - Procesar detalles de cada permiso final
+          ansible.builtin.set_fact:
+            final_permissions_details: "{{ final_permissions_details | default([]) + [item.split(',')[7]] }}"
+          loop: "{{ final_public_role_permissions }}"
+          when: final_public_role_permissions | length > 0
+
+        - name: (Remediation - CIS 3.8) - Establecer estado final después de remediación
+          ansible.builtin.set_fact:
+            cis_3_8_compliant_final: "{{ final_public_role_permissions | length == 0 }}"
+            cis_3_8_was_remediated: true
+            permissions_revoked: "{{ permissions_to_revoke | difference(final_permissions_details | default([])) }}"
+
+    # Cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_3_8_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 3.8) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_public_role_permissions: []
+            final_permissions_details: []
+            cis_3_8_compliant_final: true
+            cis_3_8_was_remediated: false
+            permissions_revoked: []
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de Permisos del rol público a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_3_8] }}"
+  vars:
+    instance_result_cis_3_8:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_3_8:
+        cis_id: "CIS 3.8"
+        parametro: "Permisos del rol servidor público"
+        initial_state:
+          permission_count: "{{ public_role_permissions_raw | length }}"
+          permissions_list: "{{ permissions_to_revoke | default([]) }}"
+        final_state:
+          permission_count: "{{ final_public_role_permissions | default([]) | length }}"
+          permissions_list: "{{ final_permissions_details | default([]) }}"
+          permissions_revoked: "{{ permissions_revoked | default([]) }}"
+        compliant_initial: "{{ cis_3_8_compliant_initial }}"
+        compliant_final: "{{ cis_3_8_compliant_final }}"
+        was_remediated: "{{ cis_3_8_was_remediated | default(false) }}"

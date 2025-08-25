@@ -1,0 +1,63 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 6.1 - Validación de entrada de usuarios (Informativo) ===========
+- name: Fase 6 - Validación de entrada de usuarios (CIS 6.1)
+  block:
+    - name: (Info - CIS 6.1) - Registrar información para el control informativo
+      ansible.builtin.set_fact:
+        cis_6_1_info:
+          description: "Asegurarse de que la entrada de usuarios de bases de datos y aplicaciones esté validada y desinfectada"
+          details: >-
+            Valide siempre las entradas de usuario recibidas de un cliente o aplicación de base de datos,
+            comprobando el tipo, la longitud, el formato y el rango antes de transmitirlas al servidor de base de datos.
+          recommendation: >-
+            Este control requiere revisión manual y posibles cambios en el código de aplicación o en objetos de base de datos.
+            No puede ser verificado ni remediado automáticamente.
+          remediation_steps:
+            - "Revise el TSQL y el código de la aplicación en busca de inyecciones SQL"
+            - "Limitar los privilegios al mínimo para enviar entradas de usuario al servidor SQL mediante comandos parametrizados y procedimientos almacenados"
+            - "Rechace entradas de usuario que contengan datos binarios, secuencias de escape y caracteres de comentario"
+            - "Valide siempre las entradas del usuario y no las utilice directamente para crear sentencias SQL"
+          verification: >-
+            Compruebe con los equipos de aplicación que cualquier interacción con la base de datos se realiza
+            mediante procedimientos almacenados y no mediante SQL dinámico. Revoque cualquier privilegio INSERT,
+            UPDATE o DELETE a los usuarios para que las modificaciones de los datos deban realizarse mediante
+            procedimientos almacenados. Verifique que no hay ninguna consulta SQL en el código de la aplicación
+            producida por concatenación de cadenas.
+          note: >-
+            Sanear la entrada del usuario puede requerir cambios en el código de la aplicación o en la sintaxis
+            de los objetos de la base de datos. Estos cambios pueden requerir que las aplicaciones o bases de
+            datos se implementen temporalmente. Cualquier cambio en TSQL o en el código de la aplicación debe
+            probarse exhaustivamente en un entorno de pruebas antes de implementarlo en producción.
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados informativos de CIS 6.1 a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_6_1] }}"
+  vars:
+    instance_result_cis_6_1:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_6_1:
+        cis_id: "CIS 6.1"
+        parametro: "Unnecessary Protocols"
+        type: "informativo"
+        info: "{{ cis_6_1_info }}"
+        compliant_initial: true # Siempre conforme (es informativo)
+        compliant_final: true # Siempre conforme (es informativo)
+        was_remediated: false # Nunca requiere remediación

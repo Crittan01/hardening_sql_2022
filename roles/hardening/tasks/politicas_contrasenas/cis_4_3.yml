@@ -1,0 +1,213 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 4.3 - CHECK_POLICY para todos los logins SQL ===========
+- name: Fase 1 - CHECK_POLICY para logins SQL (CIS 4.3)
+  block:
+    - name: Fase 1 (Check) - Verificar configuración actual
+      block:
+        - name: (Check - CIS 4.3) - Capturar logins SQL sin CHECK_POLICY
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_4_3_check }}"
+            -h-1 -W -s "|"
+          register: check_result
+          changed_when: false
+          vars:
+            hardening_cis_4_3_check: >-
+              SET NOCOUNT ON;
+              SELECT name, is_disabled
+              FROM sys.sql_logins
+              WHERE is_policy_checked = 0;
+
+        # Guardar la salida completa para el reporte
+        - name: (Check - CIS 4.3) - Guardar salida completa
+          ansible.builtin.set_fact:
+            sql_policy_logins_output_raw: "{{ check_result.stdout_lines }}"
+            sql_policy_logins_output_error: "{{ check_result.stderr | default('') }}"
+
+        # Procesar resultado para obtener la lista de logins que necesitan remediación
+        - name: (Check - CIS 4.3) - Procesar resultado para obtener lista de logins
+          ansible.builtin.set_fact:
+            sql_policy_logins_to_fix: "{{ sql_policy_logins_output_raw | reject('match', '^$') | reject('search', '-') | reject('search', 'name') | list }}"
+
+        - name: (Check - CIS 4.3) - Mostrar logins que necesitan remediación
+          ansible.builtin.debug:
+            msg: "Logins SQL sin CHECK_POLICY: {{ sql_policy_logins_to_fix }}"
+
+        # Verificar si se requiere remediación
+        - name: (Check - CIS 4.3) - Verificar si se requiere remediación
+          ansible.builtin.set_fact:
+            cis_4_3_compliant_initial: "{{ sql_policy_logins_to_fix | length == 0 }}"
+            cis_4_3_needs_remediation: "{{ sql_policy_logins_to_fix | length > 0 }}"
+
+        # Extraer nombres de login para remediación y estado de cada uno
+        - name: (Check - CIS 4.3) - Inicializar lista de logins a corregir
+          ansible.builtin.set_fact:
+            policy_logins_list: []
+            policy_logins_details: []
+          when: sql_policy_logins_to_fix | length > 0
+
+        - name: (Check - CIS 4.3) - Extraer nombres y estados de logins para remediación
+          ansible.builtin.set_fact:
+            policy_logins_list: "{{ policy_logins_list + [current_item.split('|')[0] | trim] }}"
+            policy_logins_details: "{{ policy_logins_details
+              + [{'name': current_item.split('|')[0] | trim,
+              'is_disabled': current_item.split('|')[1] | trim}] }}"
+          loop: "{{ sql_policy_logins_to_fix }}"
+          loop_control:
+            loop_var: current_item
+          when: sql_policy_logins_to_fix | length > 0
+
+        - name: (Check - CIS 4.3) - Mostrar lista de logins a corregir
+          ansible.builtin.debug:
+            msg: "Logins SQL a corregir: {{ policy_logins_list | default([]) }}"
+          when: cis_4_3_needs_remediation
+
+    # BLOQUE PARA MODO ASSESSMENT: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 4.3) - Establecer variables finales
+          ansible.builtin.set_fact:
+            sql_policy_logins_output_raw_final: "{{ sql_policy_logins_output_raw }}"
+            sql_policy_logins_output_error_final: "{{ sql_policy_logins_output_error | default('') }}"
+            sql_policy_logins_to_fix_final: []
+            policy_logins_details_final: []
+            cis_4_3_compliant_final: true
+            cis_4_3_was_remediated: false
+            policy_logins_fixed: []
+
+    - name: Fase 1 (Remediation) - Activar CHECK_POLICY para logins SQL
+      when: cis_4_3_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 4.3) - Establecer variables finales
+          ansible.builtin.set_fact:
+            sql_policy_logins_output_raw_final: "{{ sql_policy_logins_output_raw }}"
+            sql_policy_logins_output_error_final: "{{ sql_policy_logins_output_error | default('') }}"
+            sql_policy_logins_to_fix_final: []
+            policy_logins_details_final: []
+            cis_4_3_compliant_final: "{{ cis_4_3_compliant_initial }}"
+            cis_4_3_was_remediated: false
+            policy_logins_fixed: []
+
+    #        - name: (Remediation - CIS 4.3) - Activar CHECK_POLICY para cada login
+    #          ansible.windows.win_shell: >-
+    #            sqlcmd {{ sql_connection }}
+    #            -Q "{{ hardening_cis_4_3_remediation }}"
+    #            -h-1
+    #          register: remediation_results
+    #          loop: "{{ policy_logins_list }}"
+    #          loop_control:
+    #            loop_var: remediation_item
+    #          vars:
+    #            hardening_cis_4_3_remediation: >-
+    #              USE [master];
+    #              ALTER LOGIN [{{ remediation_item }}] WITH CHECK_POLICY = ON;
+    #
+    #        # Verificar nuevamente para confirmar la remediación
+    #        - name: (Remediation - CIS 4.3) - Verificar después de remediación
+    #          ansible.windows.win_shell: >-
+    #            sqlcmd {{ sql_connection }}
+    #            -i "{{ hardening_cis_4_3_check }}"
+    #            -h-1 -W -s "|"
+    #          register: final_check_result
+    #          changed_when: false
+    #          vars:
+    #            hardening_cis_4_3_check: >-
+    #              SET NOCOUNT ON;
+    #              SELECT name, is_disabled
+    #              FROM sys.sql_logins
+    #              WHERE is_policy_checked = 0;
+    #
+    #        # Guardar la salida completa final para el reporte
+    #        - name: (Remediation - CIS 4.3) - Guardar salida final completa
+    #          ansible.builtin.set_fact:
+    #            sql_policy_logins_output_raw_final: "{{ final_check_result.stdout_lines }}"
+    #            sql_policy_logins_output_error_final: "{{ final_check_result.stderr | default('') }}"
+    #
+    #        # Procesar resultado final
+    #        - name: (Remediation - CIS 4.3) - Procesar resultado final
+    #          ansible.builtin.set_fact:
+    #            sql_policy_logins_to_fix_final:
+    #              "{{ sql_policy_logins_output_raw_final
+    #              | reject('match', '^$') | reject('search', '-') | reject('search', 'name') | list }}"
+    #
+    #        - name: (Remediation - CIS 4.3) - Procesar detalles finales
+    #          ansible.builtin.set_fact:
+    #            policy_logins_details_final: []
+    #          when: sql_policy_logins_to_fix_final | length > 0
+    #
+    #        - name: (Remediation - CIS 4.3) - Extraer detalles finales
+    #          ansible.builtin.set_fact:
+    #            policy_logins_details_final: "{{ policy_logins_details_final +
+    #              [{'name': current_item.split('|')[0] | trim,
+    #              'is_disabled': current_item.split('|')[1] | trim}] }}"
+    #          loop: "{{ sql_policy_logins_to_fix_final }}"
+    #          loop_control:
+    #            loop_var: current_item
+    #          when: sql_policy_logins_to_fix_final | length > 0
+    #
+    #        - name: (Remediation - CIS 4.3) - Evaluar cumplimiento final
+    #          ansible.builtin.set_fact:
+    #            cis_4_3_compliant_final: "{{ sql_policy_logins_to_fix_final | length == 0 }}"
+    #            cis_4_3_was_remediated: true
+    #            policy_logins_fixed:
+    #              "{{ policy_logins_list | difference(sql_policy_logins_to_fix_final
+    #              | map('split', '|') | map('first') | map('trim') | list) }}"
+
+    # BLOQUE: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_4_3_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 4.3) - Establecer variables finales
+          ansible.builtin.set_fact:
+            sql_policy_logins_output_raw_final: "{{ sql_policy_logins_output_raw }}"
+            sql_policy_logins_output_error_final: "{{ sql_policy_logins_output_error | default('') }}"
+            sql_policy_logins_to_fix_final: []
+            policy_logins_details_final: []
+            cis_4_3_compliant_final: true
+            cis_4_3_was_remediated: false
+            policy_logins_fixed: []
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de CHECK_POLICY para logins SQL a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_4_3] }}"
+  vars:
+    instance_result_cis_4_3:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_4_3:
+        cis_id: "CIS 4.3"
+        parametro: "CHECK_POLICY para logins SQL"
+        initial_state:
+          logins_count: "{{ sql_policy_logins_to_fix | length }}"
+          logins_list: "{{ policy_logins_list | default([]) }}"
+          logins_details: "{{ policy_logins_details | default([]) }}"
+          output_raw: "{{ sql_policy_logins_output_raw }}"
+          output_error: "{{ sql_policy_logins_output_error | default('') }}"
+        final_state:
+          logins_count: "{{ sql_policy_logins_to_fix_final | length }}"
+          logins_list: "{{ sql_policy_logins_to_fix_final | map('split', '|') | map('first') | map('trim') | list }}"
+          logins_details: "{{ policy_logins_details_final | default([]) }}"
+          output_raw: "{{ sql_policy_logins_output_raw_final }}"
+          output_error: "{{ sql_policy_logins_output_error_final | default('') }}"
+          logins_fixed: "{{ policy_logins_fixed | default([]) }}"
+        compliant_initial: "{{ cis_4_3_compliant_initial }}"
+        compliant_final: "{{ cis_4_3_compliant_final }}"
+        was_remediated: "{{ cis_4_3_was_remediated | default(false) }}"

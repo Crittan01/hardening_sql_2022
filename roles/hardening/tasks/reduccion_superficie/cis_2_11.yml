@@ -1,0 +1,110 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 2.11 - Non-Standard Port Configuration ===========
+- name: Fase 1 - Non-Standard Port Configuration (CIS 2.11)
+  block:
+    - name: Fase 1 (Check) - Verificar si SQL Server usa puertos no estándar
+      block:
+        - name: (Check - CIS 2.11) - Verificar configuración de puerto TCP
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_11_check }}"
+            -h-1 -W
+          register: nonstandard_port_result
+          changed_when: false
+          vars:
+            hardening_cis_2_11_check: >-
+              IF (select value_data from sys.dm_server_registry where value_name = 'ListenOnAllIPs') = 1
+              SELECT COUNT(*) FROM sys.dm_server_registry WHERE registry_key like '%MSSQLServer\\SuperSocketNetLib\\Tcp\\%'
+              and value_name like '%Tcp%' and value_data='1433'
+              ELSE
+              SELECT COUNT(*) FROM sys.dm_server_registry WHERE value_name like '%Tcp%' and value_data='1433';
+
+        # Procesar el resultado: extraer el conteo de puerto 1433
+        - name: (Check - CIS 2.11) - Extraer conteo de puerto 1433
+          ansible.builtin.set_fact:
+            port_1433_count: "{{ nonstandard_port_result.stdout_lines | select('match', '^\\d+$') | first | default('0') }}"
+
+        - name: (Check - CIS 2.11) - Mostrar resultado del conteo de puerto 1433
+          ansible.builtin.debug:
+            msg: "Número de configuraciones usando el puerto estándar 1433: {{ port_1433_count }}"
+
+        # Verificar cumplimiento (0 significa que no se usa el puerto 1433)
+        - name: (Check - CIS 2.11) - Evaluar cumplimiento
+          ansible.builtin.set_fact:
+            cis_2_11_compliant_initial: "{{ port_1433_count == '0' }}"
+            port_status: "{{ 'Non-standard' if port_1433_count == '0' else 'Standard (1433)' }}"
+
+        - name: (Check - CIS 2.11) - Mostrar estado de cumplimiento
+          ansible.builtin.debug:
+            msg: "La instancia {{ hardening_current_instance }}
+              {{ 'NO' if not cis_2_11_compliant_initial else '' }} cumple con el requisito de usar un puerto no estándar."
+
+    # La remediación para este control es manual
+    - name: Fase 1 (Remediation) - Instrucciones para puerto no estándar
+      when: not cis_2_11_compliant_initial
+      block:
+        - name: (Remediation - CIS 2.11) - Mostrar mensaje de remediación manual
+          ansible.builtin.debug:
+            msg:
+              - "REMEDIACIÓN MANUAL REQUERIDA: Para cambiar el puerto de SQL Server:"
+              - "1. Abra SQL Server Configuration Manager"
+              - "2. Expanda 'SQL Server Network Configuration' y luego 'Protocols for {{ hardening_current_instance }}'"
+              - "3. Haga doble clic en TCP/IP, vaya a la pestaña 'IP Addresses'"
+              - "4. En la sección 'IPAll', cambie el valor de 'TCP Port' de 1433 a otro puerto no estándar (ej: 14330)"
+              - "5. Deje el campo 'TCP Dynamic Ports' vacío o en 0"
+              - "6. Haga clic en OK y reinicie el servicio SQL Server"
+              - "Nota: Este cambio requiere un reinicio del servicio SQL Server y puede afectar a las aplicaciones conectadas."
+
+        # Variables finales para el reporte
+        - name: (Remediation - CIS 2.11) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_2_11_compliant_final: false
+            cis_2_11_was_remediated: false
+            cis_2_11_manual_remediation_required: true
+
+    # BLOQUE: cuando no se requiere remediación
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: cis_2_11_compliant_initial
+      block:
+        - name: (No Remediation - CIS 2.11) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_2_11_compliant_final: "{{ cis_2_11_compliant_initial }}"
+            cis_2_11_was_remediated: false
+            cis_2_11_manual_remediation_required: false
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de Non-Standard Port Configuration a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_2_11] }}"
+  vars:
+    instance_result_cis_2_11:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_2_11:
+        cis_id: "CIS 2.11"
+        parametro: "Non-Standard Port Configuration"
+        description: "Asegúrese de que SQL Server está configurado para utilizar puertos no estándar"
+        port_configuration:
+          name: "TCP Port Configuration"
+          value_configured: "{{ port_status }}"
+          value_in_use: "{{ 'Count of 1433 configs: ' + port_1433_count }}"
+        compliant_initial: "{{ cis_2_11_compliant_initial }}"
+        compliant_final: "{{ cis_2_11_compliant_final | default(cis_2_11_compliant_initial) }}"
+        was_remediated: "{{ cis_2_11_was_remediated | default(false) }}"
+        manual_remediation_required: "{{ cis_2_11_manual_remediation_required | default(false) }}"

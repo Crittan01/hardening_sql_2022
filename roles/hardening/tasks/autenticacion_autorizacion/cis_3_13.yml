@@ -1,0 +1,95 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 3.13 - Pertenencia a roles de administrador en MSDB ===========
+- name: Fase 1 - Verificar pertenencia a roles de administrador en MSDB (CIS 3.13)
+  block:
+    - name: Fase 1 (Check) - Verificar pertenencia a roles admin en MSDB
+      block:
+        - name: (Check - CIS 3.13) - Capturar información de pertenencia a roles admin
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_13_check }}"
+            -h-1
+          register: msdb_admin_roles_result
+          changed_when: false
+          vars:
+            hardening_cis_3_13_check: >-
+              SET NOCOUNT ON;
+              USE [msdb]
+              SELECT count(*)
+              FROM sys.database_role_members AS drm
+              INNER JOIN sys.database_principals AS r
+              ON drm.role_principal_id = r.principal_id
+              INNER JOIN sys.database_principals AS m
+              ON drm.member_principal_id = m.principal_id
+              WHERE r.name in ('db_owner',
+              'db_securityadmin, db_accessadmin,
+              db_backupoperator, db_ddladmin,
+              db_datawriter')
+              and m.name <>'dbo'
+
+        - name: (Check - CIS 3.13) - Almacenar salida completa
+          ansible.builtin.set_fact:
+            msdb_admin_roles_output_full: "{{ msdb_admin_roles_result.stdout_lines }}"
+
+        # El resultado debe ser un solo número
+        - name: (Check - CIS 3.13) - Extraer conteo de usuarios no-dbo en roles admin
+          ansible.builtin.set_fact:
+            admin_role_members_count: "{{ msdb_admin_roles_result.stdout_lines[0] | int }}"
+
+        - name: (Check - CIS 3.13) - Mostrar resultado
+          ansible.builtin.debug:
+            msg:
+              - "Usuarios no-dbo en roles administrativos de MSDB: {{ admin_role_members_count }}"
+
+        # Verificar conformidad (debe ser 0)
+        - name: (Check - CIS 3.13) - Verificar conformidad
+          ansible.builtin.set_fact:
+            cis_3_13_compliant_initial: "{{ (admin_role_members_count | int) == 0 }}"
+            cis_3_13_needs_remediation: "{{ (admin_role_members_count | int) > 0 }}"
+
+        # Mostrar mensaje de remediación manual requerida
+        - name: (Check - CIS 3.13) - Aviso de remediación manual requerida
+          ansible.builtin.debug:
+            msg: >-
+              Se encontraron {{ admin_role_members_count }} usuarios no-dbo en roles administrativos de MSDB.
+              Se recomienda revisar estos permisos y remover manualmente los usuarios innecesarios usando:
+              USE [msdb]; ALTER ROLE [rol_name] DROP MEMBER [username];
+          when: cis_3_13_needs_remediation
+
+# Agregar los resultados de esta instancia a la lista global (solo estado inicial, sin remediación)
+- name: Agregar resultados de pertenencia a roles admin en MSDB a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_3_13] }}"
+  vars:
+    instance_result_cis_3_13:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_3_13:
+        cis_id: "CIS 3.13"
+        parametro: "Pertenencia a roles de administrador en MSDB"
+        initial_state:
+          output_full: "{{ msdb_admin_roles_output_full }}"
+          admin_role_members_count: "{{ admin_role_members_count }}"
+        final_state:
+          output_full: "{{ msdb_admin_roles_output_full }}"
+          admin_role_members_count: "{{ admin_role_members_count }}"
+        was_remediated: false
+        compliant_initial: "{{ cis_3_13_compliant_initial }}"
+        compliant_final: "{{ cis_3_13_compliant_initial }}"
+        manual_remediation_required: "{{ cis_3_13_needs_remediation }}"

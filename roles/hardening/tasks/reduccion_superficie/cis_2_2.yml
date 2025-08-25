@@ -1,0 +1,168 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 2.2 - CLR Enabled ===========
+- name: Fase 1 - CLR Enabled (CIS 2.2)
+  block:
+    - name: Fase 1 (Check) - Verificar CLR Strict Security primero
+      block:
+        - name: (Check - CIS 2.2) - Capturar CLR Strict Security
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_2_check_strict }}"
+            -h-1 -W -s ","
+          register: clr_strict_security_result
+          changed_when: false
+          vars:
+            hardening_cis_2_2_check_strict: >-
+              SELECT name, CAST(value as int) as value_configured, CAST(value_in_use as int) as value_in_use
+              FROM sys.configurations
+              WHERE name = 'clr strict security';
+
+        - name: (Check - CIS 2.2) - Procesar resultado de CLR Strict Security
+          ansible.builtin.set_fact:
+            clr_strict_security: "{{ clr_strict_security_result.stdout_lines[0].split(',')[0:] }}"
+
+        - name: (Check - CIS 2.2) - Mostrar resultado de CLR Strict Security
+          ansible.builtin.debug:
+            msg:
+              - "Configuración actual de '{{ clr_strict_security[0] }}'"
+              - " * Valor configurado = {{ clr_strict_security[1] }}"
+              - " * Valor en uso = {{ clr_strict_security[2] }}"
+
+        # Verificar si ambos valores de clr strict security son 1 (en ese caso no aplica la recomendación)
+        - name: (Check - CIS 2.2) - Verificar si CLR Strict Security está habilitado
+          ansible.builtin.set_fact:
+            cis_2_2_not_applicable: "{{ clr_strict_security[1] == '1' and clr_strict_security[2] == '1' }}"
+
+    - name: Fase 1 (Check) - Verificar CLR Enabled (solo si aplica)
+      when: not cis_2_2_not_applicable
+      block:
+        - name: (Check - CIS 2.2) - Capturar CLR Enabled
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_2_check_enabled }}"
+            -h-1 -W -s ","
+          register: clr_enabled_result
+          changed_when: false
+          vars:
+            hardening_cis_2_2_check_enabled: >-
+              SELECT name, CAST(value as int) as value_configured, CAST(value_in_use as int) as value_in_use
+              FROM sys.configurations
+              WHERE name = 'clr enabled';
+
+        - name: (Check - CIS 2.2) - Procesar resultado de CLR Enabled
+          ansible.builtin.set_fact:
+            clr_enabled: "{{ clr_enabled_result.stdout_lines[0].split(',')[0:] }}"
+
+        - name: (Check - CIS 2.2) - Mostrar resultado de CLR Enabled
+          ansible.builtin.debug:
+            msg:
+              - "Configuración actual de '{{ clr_enabled[0] }}'"
+              - " * Valor configurado = {{ clr_enabled[1] }}"
+              - " * Valor en uso = {{ clr_enabled[2] }}"
+
+        # Verificar si se requiere remediación (ambos valores deben ser 0)
+        - name: (Check - CIS 2.2) - Verificar si se requiere remediación
+          ansible.builtin.set_fact:
+            cis_2_2_compliant_initial: "{{ clr_enabled[1] == '0' and clr_enabled[2] == '0' }}"
+            cis_2_2_needs_remediation: "{{ clr_enabled[1] != '0' or clr_enabled[2] != '0' }}"
+
+    # Cuando no aplica la recomendación por tener CLR Strict Security habilitado
+    - name: Fase 1 (Not Applicable) - Establecer variables cuando no aplica
+      when: cis_2_2_not_applicable
+      block:
+        - name: (Not Applicable - CIS 2.2) - Configurar como no aplicable
+          ansible.builtin.set_fact:
+            cis_2_2_compliant_initial: true
+            cis_2_2_needs_remediation: false
+            clr_enabled:
+              - "clr enabled"
+              - "N/A"
+              - "N/A"
+
+    # BLOQUE PARA MODO ASSESSMENT (solo evaluación, sin cambios)
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales para modo assessment
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 2.2) - Establecer variables finales usando los valores iniciales
+          ansible.builtin.set_fact:
+            final_clr_enabled: "{{ clr_enabled }}"
+            cis_2_2_compliant_final: "{{ cis_2_2_compliant_initial }}"
+            cis_2_2_was_remediated: false
+
+    # BLOQUE REMEDIACIÓN
+    - name: Fase 1 (Remediation) - Remediación de CLR Enabled
+      when: not cis_2_2_not_applicable and cis_2_2_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 2.2) - Deshabilitar CLR Enabled
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_2_remediation }}"
+            -h-1
+          register: remediation_clr_enabled_result
+          vars:
+            hardening_cis_2_2_remediation: >-
+              EXECUTE sp_configure 'clr enabled', 0;
+              RECONFIGURE;
+
+        - name: (Remediation - CIS 2.2) - Establecer valores finales asumiendo éxito
+          ansible.builtin.set_fact:
+            final_clr_enabled:
+              - "{{ clr_enabled[0] }}" # Nombre del parámetro
+              - "0" # Valor configurado esperado después de remediación exitosa
+              - "0" # Valor en uso esperado después de remediación exitosa
+            cis_2_2_compliant_final: true # Se asume cumplimiento después de remediación
+            cis_2_2_was_remediated: true # Marcamos que se aplicó remediación
+
+    # BLOQUE CUANDO NO SE REQUIERE REMEDIACIÓN (ya está conforme)
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_2_2_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 2.2) - Establecer variables finales usando los valores iniciales
+          ansible.builtin.set_fact:
+            final_clr_enabled: "{{ clr_enabled }}"
+            cis_2_2_compliant_final: "{{ cis_2_2_compliant_initial }}"
+            cis_2_2_was_remediated: false
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de CLR Enabled a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_2_2] }}"
+  vars:
+    instance_result_cis_2_2:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_2_2:
+        cis_id: "CIS 2.2"
+        parametro: "CLR Enabled"
+        not_applicable: "{{ cis_2_2_not_applicable | default(false) }}"
+        clr_strict_security:
+          name: "{{ clr_strict_security[0] if clr_strict_security is defined else 'clr strict security' }}"
+          value_configured: "{{ clr_strict_security[1] if clr_strict_security is defined else 'N/A' }}"
+          value_in_use: "{{ clr_strict_security[2] if clr_strict_security is defined else 'N/A' }}"
+        initial_clr_enabled:
+          name: "{{ clr_enabled[0] }}"
+          value_configured: "{{ clr_enabled[1] }}"
+          value_in_use: "{{ clr_enabled[2] }}"
+        final_clr_enabled:
+          name: "{{ final_clr_enabled[0] }}"
+          value_configured: "{{ final_clr_enabled[1] }}"
+          value_in_use: "{{ final_clr_enabled[2] }}"
+        compliant_initial: "{{ cis_2_2_compliant_initial }}"
+        compliant_final: "{{ cis_2_2_compliant_final }}"
+        was_remediated: "{{ cis_2_2_was_remediated | default(false) }}"

@@ -1,0 +1,141 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 2.13 - Disable SA Account ===========
+- name: Fase 1 - Disable SA Account (CIS 2.13)
+  block:
+    - name: Fase 1 (Check) - Verificar si la cuenta SA está deshabilitada
+      block:
+        - name: (Check - CIS 2.13) - Verificar estado de la cuenta SA
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_13_check }}"
+            -h-1
+          register: sa_account_result
+          changed_when: false
+          vars:
+            hardening_cis_2_13_check: >-
+              SELECT name, is_disabled
+              FROM sys.server_principals
+              WHERE sid = 0x01
+              AND is_disabled = 0;
+
+        # Guardar la salida completa
+        - name: (Check - CIS 2.13) - Guardar salida completa
+          ansible.builtin.set_fact:
+            sa_output_full: "{{ sa_account_result.stdout_lines }}"
+
+        # Determinar si la cuenta SA está habilitada
+        - name: (Check - CIS 2.13) - Evaluar resultado
+          ansible.builtin.set_fact:
+            sa_account_enabled: "{{ sa_account_result.stdout_lines | select('match', '^sa') | list | length > 0 }}"
+            sa_name: "{{ sa_account_result.stdout_lines | select('match', '^sa') | first | default('sa') }}"
+
+        - name: (Check - CIS 2.13) - Mostrar estado de la cuenta SA
+          ansible.builtin.debug:
+            msg: "La cuenta SA ({{ sa_name }}) está {{ 'habilitada' if sa_account_enabled else 'deshabilitada o no existe' }}"
+
+        # Verificar cumplimiento (SA debe estar deshabilitada)
+        - name: (Check - CIS 2.13) - Evaluar cumplimiento
+          ansible.builtin.set_fact:
+            cis_2_13_compliant_initial: "{{ not sa_account_enabled }}"
+            cis_2_13_needs_remediation: "{{ sa_account_enabled }}"
+
+    # BLOQUE PARA MODO ASSESSMENT: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 2.13) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_sa_account_enabled: false
+            cis_2_13_compliant_final: true
+            cis_2_13_was_remediated: false
+            sa_output_full_final: "{{ sa_output_full }}"
+
+    - name: Fase 1 (Remediation) - Deshabilitar cuenta SA
+      when: cis_2_13_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 2.13) - Deshabilitar cuenta SA
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_13_remediation }}"
+            -h-1
+          register: remediation_sa_account_result
+          vars:
+            hardening_cis_2_13_remediation: >-
+              USE [master]
+              DECLARE @tsql nvarchar(max)
+              SET @tsql = 'ALTER LOGIN ' + SUSER_NAME(0x01) + ' DISABLE'
+              EXEC (@tsql)
+
+        # Verificar nuevamente para confirmar la remediación
+        - name: (Remediation - CIS 2.13) - Check - Verificar estado final después de remediación
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_13_check }}"
+            -h-1
+          register: final_check_result
+          changed_when: false
+          vars:
+            hardening_cis_2_13_check: >-
+              SELECT name, is_disabled
+              FROM sys.server_principals
+              WHERE sid = 0x01
+              AND is_disabled = 0;
+
+        # Guardar la salida completa final
+        - name: (Remediation - CIS 2.13) - Guardar salida completa final
+          ansible.builtin.set_fact:
+            sa_output_full_final: "{{ final_check_result.stdout_lines }}"
+
+        # Procesar resultado final
+        - name: (Remediation - CIS 2.13) - Evaluar resultado final
+          ansible.builtin.set_fact:
+            final_sa_account_enabled: "{{ final_check_result.stdout_lines | select('match', '^sa') | list | length > 0 }}"
+            cis_2_13_compliant_final: "{{ final_check_result.stdout_lines | select('match', '^sa') | list | length == 0 }}"
+            cis_2_13_was_remediated: "{{ not (final_check_result.stdout_lines | select('match', '^sa') | list | length > 0) }}"
+
+    # BLOQUE: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_2_13_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 2.13) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_sa_account_enabled: false
+            cis_2_13_compliant_final: true
+            cis_2_13_was_remediated: false
+            sa_output_full_final: "{{ sa_output_full }}"
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de Disable SA Account a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_2_13] }}"
+  vars:
+    instance_result_cis_2_13:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_2_13:
+        cis_id: "CIS 2.13"
+        parametro: "Disable SA Account"
+        sa_account_enabled_initial: "{{ sa_account_enabled }}"
+        sa_account_enabled_final: "{{ final_sa_account_enabled | default(false) }}"
+        sa_name: "{{ sa_name }}"
+        compliant_initial: "{{ cis_2_13_compliant_initial }}"
+        compliant_final: "{{ cis_2_13_compliant_final | default(true) }}"
+        was_remediated: "{{ cis_2_13_was_remediated | default(false) }}"
+        output_initial: "{{ sa_output_full }}"
+        output_final: "{{ sa_output_full_final | default(sa_output_full) }}"

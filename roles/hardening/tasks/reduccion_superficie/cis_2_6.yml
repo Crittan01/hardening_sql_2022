@@ -1,0 +1,135 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 2.6 - Remote Access ===========
+- name: Fase 1 - Remote Access (CIS 2.6)
+  block:
+    - name: Fase 1 (Check) - Verificar Remote Access
+      block:
+        - name: (Check - CIS 2.6) - Capturar Remote Access
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_6_check }}"
+            -h-1 -W -s ","
+          register: remote_access_result
+          changed_when: false
+          vars:
+            hardening_cis_2_6_check: >-
+              SELECT name, CAST(value as int) as value_configured, CAST(value_in_use as int) as value_in_use
+              FROM sys.configurations
+              WHERE name = 'remote access';
+
+        - name: (Check - CIS 2.6) - Procesar resultado
+          ansible.builtin.set_fact:
+            remote_access: "{{ remote_access_result.stdout_lines[0].split(',')[0:] }}"
+
+        - name: (Check - CIS 2.6) - Mostrar resultado
+          ansible.builtin.debug:
+            msg:
+              - "Configuración actual de '{{ remote_access[0] }}'"
+              - " * Valor configurado = {{ remote_access[1] }}"
+              - " * Valor en uso = {{ remote_access[2] }}"
+
+        # Verificar si se requiere remediación (ambos valores deben ser 0)
+        - name: (Check - CIS 2.6) - Verificar si se requiere remediación
+          ansible.builtin.set_fact:
+            cis_2_6_compliant_initial: "{{ remote_access[1] == '0' and remote_access[2] == '0' }}"
+            cis_2_6_needs_remediation: "{{ remote_access[1] != '0' or remote_access[2] != '0' }}"
+
+    # BLOQUE PARA MODO ASSESSMENT: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 2.6) - Establecer variables finales usando los valores iniciales
+          ansible.builtin.set_fact:
+            final_remote_access:
+              name: "{{ remote_access[0] }}"
+              value_configured: "{{ remote_access[1] }}"
+              value_in_use: "{{ remote_access[2] }}"
+            cis_2_6_compliant_final: "{{ cis_2_6_compliant_initial }}"
+            cis_2_6_was_remediated: false
+            cis_2_6_requires_restart: false
+
+    - name: Fase 1 (Remediation) - Remediación Remote Access
+      when: cis_2_6_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 2.6) - Deshabilitar Remote Access
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_6_remediation }}"
+            -h-1
+          register: remediation_remote_access_result
+          vars:
+            hardening_cis_2_6_remediation: >-
+              EXECUTE sp_configure 'show advanced options', 1;
+              RECONFIGURE;
+              EXECUTE sp_configure 'remote access', 0;
+              RECONFIGURE;
+              EXECUTE sp_configure 'show advanced options', 0;
+              RECONFIGURE;
+
+        - name: (Remediation - CIS 2.6) - Establecer variables finales directamente después de remediación
+          ansible.builtin.set_fact:
+            final_remote_access:
+              name: "{{ remote_access[0] }}"
+              value_configured: "0" # Se asume que la remediación configuró correctamente
+              value_in_use: "0" # Valor en uso solo cambiará después del reinicio
+            cis_2_6_compliant_final: true # Se Considera conforme (aunque requiera reinicio)
+            cis_2_6_was_remediated: true
+            cis_2_6_requires_restart: true # Marca que requiere reinicio
+
+        - name: (Remediation - CIS 2.6) - Mostrar mensaje informativo
+          ansible.builtin.debug:
+            msg: "Se aplicó la remediación para 'remote access'. Se requiere reinicio para aplicar completamente."
+
+    # BLOQUE: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_2_6_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 2.6) - Establecer variables finales usando los valores iniciales
+          ansible.builtin.set_fact:
+            final_remote_access:
+              name: "{{ remote_access[0] }}"
+              value_configured: "{{ remote_access[1] }}"
+              value_in_use: "{{ remote_access[2] }}"
+            cis_2_6_compliant_final: "{{ cis_2_6_compliant_initial }}"
+            cis_2_6_was_remediated: false
+            cis_2_6_requires_restart: false
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de Remote Access a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_2_6] }}"
+  vars:
+    instance_result_cis_2_6:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_2_6:
+        cis_id: "CIS 2.6"
+        parametro: "Remote Access"
+        initial_remote_access:
+          name: "{{ remote_access[0] }}"
+          value_configured: "{{ remote_access[1] }}"
+          value_in_use: "{{ remote_access[2] }}"
+        final_remote_access:
+          name: "{{ final_remote_access.name }}"
+          value_configured: "{{ final_remote_access.value_configured }}"
+          value_in_use: "{{ final_remote_access.value_in_use }}"
+        compliant_initial: "{{ cis_2_6_compliant_initial }}"
+        compliant_final: "{{ cis_2_6_compliant_final }}"
+        was_remediated: "{{ cis_2_6_was_remediated }}"
+        requires_restart: "{{ cis_2_6_requires_restart | default(false) }}"

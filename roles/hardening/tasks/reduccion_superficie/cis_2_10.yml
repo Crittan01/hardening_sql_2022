@@ -1,0 +1,57 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 2.10 - Validación de entrada de usuarios (Informativo) ===========
+- name: Fase 1 - Validación de entrada de usuarios (CIS 2.10)
+  block:
+    - name: (Info - CIS 2.10) - Registrar información para el control informativo
+      ansible.builtin.set_fact:
+        cis_2_10_info:
+          description: "Asegúrese de que los protocolos innecesarios de SQL Server estén configurados en 'Desactivado'"
+          details: >-
+            SQL Server admite memoria compartida, capitalizaciones con nombre y protocolos TCP/IP.
+            Sin embargo, SQL Server debe configurarse para utilizar al mínimo los protocolos necesarios para las necesidades de la organización.
+          recommendation: >-
+            Este control requiere revisión manual.
+            No puede ser verificado ni remediado automáticamente.
+          remediation_steps:
+            - "Abra SQL Server 2022 Configuration Manager"
+            - "Vaya a SQL Server Network Configuration"
+            - "Asegúrese de que solo estén habilitados los protocolos necesarios"
+          verification:
+            - "Abra SQL Server 2022 Configuration Manager"
+            - "Vaya a SQL Server Network Configuration"
+            - "Asegúrese de que solo estén habilitados los protocolos necesarios"
+          note: >-
+            Los servicios del motor de base de datos (MSSQL y SQLAgent) deben detenerse y reiniciarse para que el cambio surta efecto.
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados informativos de CIS 2.10 a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_2_10] }}"
+  vars:
+    instance_result_cis_2_10:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_2_10:
+        cis_id: "CIS 2.10"
+        parametro: "Unnecessary Protocols"
+        type: "informativo"
+        info: "{{ cis_2_10_info }}"
+        compliant_initial: true # Siempre conforme (es informativo)
+        compliant_final: true # Siempre conforme (es informativo)
+        was_remediated: false # Nunca requiere remediación

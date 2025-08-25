@@ -1,0 +1,247 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 3.3 - Usuarios huérfanos ===========
+- name: Fase 1 - Usuarios huérfanos (CIS 3.3)
+  block:
+    - name: Fase 1 (Check) - Obtener bases de datos para verificar
+      block:
+        - name: (Check - CIS 3.3) - Obtener lista de bases de datos a verificar
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_3_dbs }}"
+            -h-1 -W -s ","
+          register: databases_result
+          changed_when: false
+          vars:
+            hardening_cis_3_3_dbs: >-
+              SET NOCOUNT ON; SELECT name FROM sys.databases
+              WHERE state = 0
+              AND name NOT IN ('master', 'tempdb', 'msdb', 'model');
+
+        - name: (Check - CIS 3.3) - Procesar lista de bases de datos
+          ansible.builtin.set_fact:
+            databases_to_check: "{{ databases_result.stdout_lines | reject('match', '^$') | list }}"
+
+        - name: (Check - CIS 3.3) - Mostrar bases de datos a verificar
+          ansible.builtin.debug:
+            msg: "Bases de datos a verificar: {{ databases_to_check }}"
+
+        # Inicializar variables para almacenar resultados
+        - name: (Check - CIS 3.3) - Inicializar variables para resultados
+          ansible.builtin.set_fact:
+            orphaned_users_by_db: {}
+            orphaned_users_by_db_raw: {} # Para almacenar todos los usuarios incluyendo dbo
+            databases_with_issues: []
+            orphaned_users_count: 0 # Inicializado como número
+            dbo_excluded_count: 0 # Contador de veces que se excluyó dbo
+            cis_3_3_compliant_initial: true # Asumimos conformidad hasta encontrar algún problema
+
+        # Verificar cada base de datos
+        - name: (Check - CIS 3.3) - Verificar usuarios huérfanos en cada base de datos
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -d "{{ db_item }}"
+            -Q "{{ hardening_cis_3_3_check }}"
+            -h-1 -W
+          register: check_result
+          failed_when: false
+          changed_when: false
+          loop: "{{ databases_to_check }}"
+          loop_control:
+            loop_var: db_item
+            label: "{{ db_item }}"
+          vars:
+            hardening_cis_3_3_check: >-
+              SET NOCOUNT ON;
+              SELECT dp.type_desc, dp.SID, dp.name as orphan_user_name,
+              dp.authentication_type_desc FROM
+              sys.database_principals AS dp LEFT JOIN
+              sys.server_principals as sp ON dp.sid=sp.sid
+              WHERE sp.sid IS NULL AND
+              dp.authentication_type_desc = 'INSTANCE'
+              AND dp.name != 'dbo';
+
+        - name: (Check - CIS 3.3) - DEBUG - Mostrar resultados de verificación
+          ansible.builtin.debug:
+            var: check_result
+            verbosity: 1
+
+        # Procesar resultados con exclusión de 'dbo'
+        - name: (Check - CIS 3.3) - Procesar resultados de cada base de datos
+          ansible.builtin.set_fact:
+            orphaned_users_by_db_raw: "{{ orphaned_users_by_db_raw | combine({check_item.db_item: check_item.stdout_lines | reject('match', '^$') | list}) }}"
+            orphaned_users_by_db: "{{ orphaned_users_by_db | combine({check_item.db_item: filtered_users}) }}"
+            databases_with_issues: "{{ databases_with_issues + ([check_item.db_item] if filtered_users | length > 0 else []) }}"
+            orphaned_users_count: "{{ (orphaned_users_count | int) + (filtered_users | length) }}"
+          vars:
+            # Filtrar usuarios excluyendo 'dbo' (doble seguridad)
+            filtered_users: "{{ check_item.stdout_lines | reject('match', '^$') | reject('search', '\\bdbo\\b') | list }}"
+          loop: "{{ check_result.results }}"
+          loop_control:
+            loop_var: check_item
+            label: "{{ check_item.db_item }}"
+
+        # Contar cuántas veces se excluyó 'dbo' para reporte
+        - name: (Check - CIS 3.3) - Contar exclusiones de 'dbo'
+          ansible.builtin.set_fact:
+            dbo_excluded_count:
+              "{{ dbo_excluded_count | int + (check_item.stdout_lines
+              | reject('match', '^$') | select('search', '\\bdbo\\b') | list | length) }}"
+          loop: "{{ check_result.results }}"
+          loop_control:
+            loop_var: check_item
+            label: "{{ check_item.db_item }}"
+
+        - name: (Check - CIS 3.3) - Actualizar estado de conformidad
+          ansible.builtin.set_fact:
+            cis_3_3_compliant_initial: "{{ (orphaned_users_count | int) == 0 }}"
+            cis_3_3_needs_remediation: "{{ (orphaned_users_count | int) > 0 }}"
+
+        - name: (Check - CIS 3.3) - Mostrar información de exclusión
+          ansible.builtin.debug:
+            msg:
+              - "Usuario 'dbo' excluido de la verificación/remediación (encontrado {{ dbo_excluded_count }} veces)"
+              - "Bases de datos con usuarios huérfanos (excluyendo dbo): {{ databases_with_issues | join(', ') }}"
+          when: databases_with_issues | length > 0 or dbo_excluded_count | int > 0
+
+        - name: (Check - CIS 3.3) - Mostrar detalle de usuarios huérfanos
+          ansible.builtin.debug:
+            msg: "Base de datos {{ db_item }}: {{ orphaned_users_by_db[db_item] | join(', ') }}"
+          loop: "{{ databases_with_issues }}"
+          loop_control:
+            loop_var: db_item
+            label: "{{ db_item }}"
+          when: databases_with_issues | length > 0
+
+    # BLOQUE PARA MODO ASSESSMENT: Cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 3.3) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_orphaned_users_by_db: {}
+            final_databases_with_issues: []
+            final_orphaned_users_count: 0
+            final_dbo_excluded_count: "{{ dbo_excluded_count | default(0) }}"
+            cis_3_3_compliant_final: "{{ cis_3_3_compliant_initial }}"
+            cis_3_3_was_remediated: false
+            orphaned_users_remediated: []
+            databases_remediated: []
+
+    # Remediar usuarios huérfanos (excluyendo 'dbo')
+    - name: Fase 1 (Remediation) - Remediar usuarios huérfanos
+      when: cis_3_3_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: Inicializar variables para remediación
+          ansible.builtin.set_fact:
+            orphaned_users_remediated: []
+            databases_remediated: []
+
+        - name: (Remediation - CIS 3.3) - Procesar bases de datos con problemas
+          ansible.builtin.include_tasks:
+            file: autenticacion_autorizacion/cis_3_3_remediate_db.yml
+          loop: "{{ databases_with_issues }}"
+          loop_control:
+            loop_var: current_db
+            label: "{{ current_db }}"
+
+        - name: (Remediation - CIS 3.3) - Verificar bases de datos después de remediación
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -d "{{ db_item }}"
+            -Q "{{ hardening_cis_3_3_check }}"
+            -h-1 -W
+          register: final_check_result
+          failed_when: false
+          loop: "{{ databases_with_issues }}"
+          loop_control:
+            loop_var: db_item
+            label: "{{ db_item }}"
+          changed_when: false
+          vars:
+            hardening_cis_3_3_check: >-
+              SET NOCOUNT ON;
+              SELECT dp.type_desc, dp.SID, dp.name as orphan_user_name,
+              dp.authentication_type_desc FROM
+              sys.database_principals AS dp LEFT JOIN
+              sys.server_principals as sp ON dp.sid=sp.sid
+              WHERE sp.sid IS NULL AND
+              dp.authentication_type_desc = 'INSTANCE'
+              AND dp.name != 'dbo';
+
+        - name: (Remediation - CIS 3.3) - Procesar resultados finales
+          ansible.builtin.set_fact:
+            final_orphaned_users_by_db: "{{ final_orphaned_users_by_db | default({}) | combine({check_item.db_item: filtered_final_users}) }}"
+            final_databases_with_issues: "{{ final_databases_with_issues | default([]) + ([check_item.db_item] if filtered_final_users | length > 0 else []) }}"
+            final_orphaned_users_count: "{{ (final_orphaned_users_count | default(0) | int) + (filtered_final_users | length) }}"
+          vars:
+            # Filtrar usuarios excluyendo 'dbo' en verificación final
+            filtered_final_users: "{{ check_item.stdout_lines | reject('match', '^$') | reject('search', '\\bdbo\\b') | list }}"
+          loop: "{{ final_check_result.results }}"
+          loop_control:
+            loop_var: check_item
+            label: "{{ check_item.db_item }}"
+
+        - name: (Remediation - CIS 3.3) - Establecer estado final de conformidad
+          ansible.builtin.set_fact:
+            cis_3_3_compliant_final: "{{ (final_orphaned_users_count | default(0) | int) == 0 }}"
+            cis_3_3_was_remediated: true
+            final_dbo_excluded_count: "{{ dbo_excluded_count | default(0) }}"
+
+    # Cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_3_3_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 3.3) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_orphaned_users_by_db: {}
+            final_databases_with_issues: []
+            final_orphaned_users_count: 0
+            final_dbo_excluded_count: "{{ dbo_excluded_count | default(0) }}"
+            cis_3_3_compliant_final: "{{ cis_3_3_compliant_initial }}"
+            cis_3_3_was_remediated: false
+            orphaned_users_remediated: []
+            databases_remediated: []
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de usuarios huérfanos a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_3_3] }}"
+  vars:
+    instance_result_cis_3_3:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_3_3:
+        cis_id: "CIS 3.3"
+        parametro: "Usuarios huérfanos"
+        initial_state:
+          databases_checked: "{{ databases_to_check | default([]) }}"
+          databases_with_issues: "{{ databases_with_issues | default([]) }}"
+          orphaned_users_by_db: "{{ orphaned_users_by_db | default({}) }}"
+          orphaned_users_count: "{{ orphaned_users_count | default(0) | int }}"
+          dbo_excluded_count: "{{ dbo_excluded_count | default(0) | int }}"
+        final_state:
+          databases_remediated: "{{ databases_remediated | default([]) }}"
+          orphaned_users_remediated: "{{ orphaned_users_remediated | default([]) }}"
+          databases_with_issues: "{{ final_databases_with_issues | default([]) }}"
+          orphaned_users_by_db: "{{ final_orphaned_users_by_db | default({}) }}"
+          orphaned_users_count: "{{ final_orphaned_users_count | default(0) | int }}"
+          dbo_excluded_count: "{{ final_dbo_excluded_count | default(0) | int }}"
+        compliant_initial: "{{ cis_3_3_compliant_initial | default(true) }}"
+        compliant_final: "{{ cis_3_3_compliant_final | default(cis_3_3_compliant_initial) }}"
+        was_remediated: "{{ cis_3_3_was_remediated | default(false) }}"

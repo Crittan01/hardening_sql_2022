@@ -1,0 +1,211 @@
+---
+# =========== CIS 1.2 - Asegúrese de que se utilicen Member Server de función única ===========
+- name: Fase 1 - Verificar que SQL Server esté en un servidor de función única (CIS 1.2)
+  block:
+    - name: Fase 1 (Check) - Verificar servicios, procesos, puertos y directorios no permitidos
+      block:
+        # 1. Verificar servicios no permitidos (utilizando win_service_info)
+        - name: (Check - CIS 1.2) - Obtener información de todos los servicios
+          ansible.windows.win_service_info:
+          register: all_services_info
+
+        - name: (Check - CIS 1.2) - Filtrar servicios no permitidos
+          ansible.builtin.set_fact:
+            non_compliant_services: "{{ all_services_info.services | selectattr('display_name', 'regex', 'IIS|Web|Tomcat|WebLogic|Apache') | list }}"
+
+        - name: (Check - CIS 1.2) - Contar servicios no permitidos encontrados
+          ansible.builtin.set_fact:
+            cis_1_2_services_found: "{{ non_compliant_services | length }}"
+            cis_1_2_services_details: "{{ non_compliant_services | map(attribute='display_name') | list }}"
+
+        # 2. Verificar procesos no permitidos
+        - name: (Check - CIS 1.2) - Verificar procesos no permitidos
+          ansible.windows.win_shell: |
+            $processes = Get-Process | Where-Object { $_.ProcessName -match 'tomcat|java|w3wp|wlserver|httpd|apache' } | Select-Object ProcessName
+            if ($processes) {
+                # Asegurar que siempre devolvemos un array, incluso para un solo elemento
+                if ($processes -is [array]) {
+                    $processes | ConvertTo-Json -Compress
+                } else {
+                    @($processes) | ConvertTo-Json -Compress
+                }
+            } else {
+                "[]"
+            }
+          register: process_check_result
+          changed_when: false
+
+        - name: (Check - CIS 1.2) - Procesar resultado de procesos
+          ansible.builtin.set_fact:
+            cis_1_2_processes_raw: >-
+              {{
+                (process_check_result.stdout | from_json)
+                if (process_check_result.stdout and process_check_result.stdout != '[]')
+                else []
+              }}
+
+        - name: (Check - CIS 1.2) - Normalizar procesos a lista
+          ansible.builtin.set_fact:
+            cis_1_2_processes_normalized: >-
+              {{
+                [cis_1_2_processes_raw] if (cis_1_2_processes_raw is mapping)
+                else (cis_1_2_processes_raw if (cis_1_2_processes_raw is sequence) else [])
+              }}
+
+        - name: (Check - CIS 1.2) - Contar procesos no permitidos
+          ansible.builtin.set_fact:
+            cis_1_2_processes_found: "{{ cis_1_2_processes_normalized | length }}"
+            cis_1_2_processes_details: "{{ cis_1_2_processes_normalized | map(attribute='ProcessName') | list }}"
+
+        # 3. Verificar puertos en escucha no permitidos
+        - name: (Check - CIS 1.2) - Verificar puertos en escucha no permitidos
+          ansible.windows.win_shell: |
+            $ports = Get-NetTCPConnection | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(80, 443, 8080) } | Select-Object LocalPort
+            if ($ports) {
+                # Asegurar que siempre devolvemos un array, incluso para un solo elemento
+                if ($ports -is [array]) {
+                    $ports | ConvertTo-Json -Compress
+                } else {
+                    @($ports) | ConvertTo-Json -Compress
+                }
+            } else {
+                "[]"
+            }
+          register: port_check_result
+          changed_when: false
+
+        - name: (Check - CIS 1.2) - Procesar resultado de puertos
+          ansible.builtin.set_fact:
+            cis_1_2_ports_raw: >-
+              {{
+                (port_check_result.stdout | from_json)
+                if (port_check_result.stdout and port_check_result.stdout != '[]')
+                else []
+              }}
+
+        - name: (Check - CIS 1.2) - Normalizar puertos a lista
+          ansible.builtin.set_fact:
+            cis_1_2_ports_normalized: >-
+              {{
+                [cis_1_2_ports_raw] if (cis_1_2_ports_raw is mapping)
+                else (cis_1_2_ports_raw if (cis_1_2_ports_raw is sequence) else [])
+              }}
+
+        - name: (Check - CIS 1.2) - Contar puertos no permitidos
+          ansible.builtin.set_fact:
+            cis_1_2_ports_found: "{{ cis_1_2_ports_normalized | length }}"
+            cis_1_2_ports_details: "{{ cis_1_2_ports_normalized | map(attribute='LocalPort') | list }}"
+
+        # 4. Verificar rutas no permitidas
+        - name: (Check - CIS 1.2) - Verificar directorios no permitidos
+          ansible.windows.win_stat:
+            path: "{{ folder_item }}"
+          register: path_check_result
+          loop:
+            - "C:\\Program Files\\Apache Software Foundation\\Tomcat"
+            - "C:\\Program Files (x86)\\Apache Software Foundation\\Tomcat"
+            - "C:\\Program Files\\Oracle\\Middleware"
+            - "C:\\Program Files (x86)\\Oracle\\Middleware"
+            - "C:\\inetpub"
+          loop_control:
+            loop_var: folder_item
+
+        - name: (Check - CIS 1.2) - Contar directorios no permitidos
+          ansible.builtin.set_fact:
+            cis_1_2_paths_found:
+              "{{ path_check_result.results | selectattr('stat.exists', 'defined')
+              | selectattr('stat.exists', 'equalto', true) | list | length }}"
+            cis_1_2_paths_details:
+              "{{ path_check_result.results | selectattr('stat.exists', 'defined')
+              | selectattr('stat.exists', 'equalto', true) | map(attribute='folder_item') | list }}"
+
+        # 5. Determinar cumplimiento general
+        - name: (Check - CIS 1.2) - Determinar cumplimiento
+          ansible.builtin.set_fact:
+            cis_1_2_total_findings:
+              "{{ cis_1_2_services_found | int + cis_1_2_processes_found | int + cis_1_2_ports_found
+              | int + cis_1_2_paths_found | int }}"
+            cis_1_2_compliant_initial:
+              "{{ cis_1_2_services_found | int == 0 and cis_1_2_processes_found
+              | int == 0 and cis_1_2_ports_found | int == 0 and cis_1_2_paths_found | int == 0 }}"
+
+        # 6. Mostrar resultados de la verificación
+        - name: (Check - CIS 1.2) - Mostrar resultados
+          ansible.builtin.debug:
+            msg:
+              - "Resultados de la verificación CIS 1.2 (Member Server de función única):"
+              - "Servicios no permitidos encontrados: {{ cis_1_2_services_found }} ({{ cis_1_2_services_details | join(', ')
+                if cis_1_2_services_details else 'ninguno' }})"
+              - "Procesos no permitidos encontrados: {{ cis_1_2_processes_found }} ({{ cis_1_2_processes_details | join(', ')
+                if cis_1_2_processes_details else 'ninguno' }})"
+              - "Puertos no permitidos en escucha: {{ cis_1_2_ports_found }} ({{ cis_1_2_ports_details | join(', ')
+                if cis_1_2_ports_details else 'ninguno' }})"
+              - "Directorios no permitidos encontrados: {{ cis_1_2_paths_found }} ({{ cis_1_2_paths_details | join(', ')
+                if cis_1_2_paths_details else 'ninguno' }})"
+              - "Cumplimiento: {{ 'Conforme' if cis_1_2_compliant_initial else 'No Conforme' }}"
+
+    # La remediación para este control es manual
+    - name: Fase 1 (Nota de Remediación) - Instrucciones para servidor de función única
+      when: not cis_1_2_compliant_initial
+      block:
+        - name: (Note - CIS 1.2) - Mostrar mensaje de remediación manual
+          ansible.builtin.debug:
+            msg:
+              - "ACCIÓN MANUAL REQUERIDA: El servidor no cumple con los criterios de servidor de función única."
+              - "Se recomienda desinstalar o deshabilitar las siguientes funciones/servicios no permitidos:"
+              - "{{ '- Servicios: ' + cis_1_2_services_details | join(', ') if cis_1_2_services_details else '' }}"
+              - "{{ '- Procesos: ' + cis_1_2_processes_details | join(', ') if cis_1_2_processes_details else '' }}"
+              - "{{ '- Puertos: ' + cis_1_2_ports_details | map('string') | join(', ') if cis_1_2_ports_details else '' }}"
+              - "{{ '- Directorios: ' + cis_1_2_paths_details | join(', ') if cis_1_2_paths_details else '' }}"
+              - "Se recomienda instalar SQL Server en un servidor dedicado sin funciones adicionales."
+
+        # Variables finales para el reporte
+        - name: (Note - CIS 1.2) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_1_2_compliant_final: false
+            cis_1_2_was_remediated: false
+            cis_1_2_manual_remediation_required: true
+
+    # BLOQUE: cuando no se requiere remediación
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: cis_1_2_compliant_initial
+      block:
+        - name: (No Remediation - CIS 1.2) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_1_2_compliant_final: true
+            cis_1_2_was_remediated: false
+            cis_1_2_manual_remediation_required: false
+
+# Agregar los resultados a la lista global
+- name: Agregar resultados de Member Server de función única a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_1_2] }}"
+  vars:
+    instance_result_cis_1_2:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_1_2:
+        cis_id: "CIS 1.2"
+        parametro: "Member Server de función única"
+        description: "Asegúrese de que se utilicen Member Server de función única."
+        verificacion_info:
+          servicios_encontrados: "{{ cis_1_2_services_found }}"
+          servicios_detalles: "{{ cis_1_2_services_details }}"
+          procesos_encontrados: "{{ cis_1_2_processes_found }}"
+          procesos_detalles: "{{ cis_1_2_processes_details }}"
+          puertos_encontrados: "{{ cis_1_2_ports_found }}"
+          puertos_detalles: "{{ cis_1_2_ports_details }}"
+          directorios_encontrados: "{{ cis_1_2_paths_found }}"
+          directorios_detalles: "{{ cis_1_2_paths_details }}"
+          total_hallazgos: "{{ cis_1_2_total_findings }}"
+        verificacion: >-
+          Asegúrese de que no haya otras funciones habilitadas para el sistema operativo subyacente
+          y que no se instalen herramientas excesivas, según la política empresarial.
+          Específicamente, verificar la ausencia de servicios web (IIS, Tomcat), etc.
+        implementacion: >-
+          Desinstale el exceso de herramientas y/o elimine funciones innecesarias del sistema operativo subyacente.
+        nota: >-
+          Se recomienda instalar el software SQL Server en un servidor dedicado.
+        compliant_initial: "{{ cis_1_2_compliant_initial | default(false) }}"
+        compliant_final: "{{ cis_1_2_compliant_final | default(false) }}"
+        was_remediated: "{{ cis_1_2_was_remediated | default(false) }}"
+        manual_remediation_required: "{{ cis_1_2_manual_remediation_required | default(true) }}"

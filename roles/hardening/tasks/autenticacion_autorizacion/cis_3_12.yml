@@ -1,0 +1,155 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 3.12 - Limitación de rol SYSADMIN ===========
+- name: Fase 1 - Verificar límite de permisos SYSADMIN (CIS 3.12)
+  block:
+    - name: Fase 1 (Check) - Verificar cuentas con rol SYSADMIN
+      block:
+        - name: (Check - CIS 3.12) - Verificar cuentas de servicio con rol SYSADMIN
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_12_acc_serv }}"
+            -h-1 -W -s ","
+          register: sysadmin_service_accounts_result
+          failed_when: false
+          changed_when: false
+          vars:
+            hardening_cis_3_12_acc_serv: >-
+              SELECT distinct(name),type_desc
+              FROM master.sys.server_principals a ,
+              sys.dm_server_services b
+              WHERE IS_SRVROLEMEMBER('sysadmin',name) = 1 and
+              a.name=b.service_account
+
+        - name: (Check - CIS 3.12) - Verificar cuentas no permitidas con rol SYSADMIN
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_3_12_acc_allow }}"
+            -h-1 -W -s ","
+          register: non_allowed_accounts_result
+          failed_when: false
+          changed_when: false
+          vars:
+            hardening_cis_3_12_acc_allow: >-
+              SELECT distinct(name),type_desc
+              FROM master.sys.server_principals
+              WHERE IS_SRVROLEMEMBER('sysadmin',name) = 1
+              AND name not in (
+                'NT SERVICE\\SQLWRITER',
+                'NT SERVICE\\Winmgmt',
+                'NT SERVICE\\MSSQLSERVER',
+                'NT SERVICE\\SQLSERVERAGENT'
+                )
+
+        - name: (Check - CIS 3.12) - Procesar resultados
+          ansible.builtin.set_fact:
+            service_accounts: "{{ sysadmin_service_accounts_result.stdout_lines | default([]) }}"
+            non_allowed_accounts: "{{ non_allowed_accounts_result.stdout_lines | default([]) }}"
+
+        - name: (Check - CIS 3.12) - Mostrar cuentas de servicio encontradas
+          ansible.builtin.debug:
+            msg: "Cuentas de servicio con rol SYSADMIN: {{ service_accounts }}"
+
+        - name: (Check - CIS 3.12) - Mostrar cuentas no permitidas encontradas
+          ansible.builtin.debug:
+            msg: "Cuentas no permitidas con rol SYSADMIN: {{ non_allowed_accounts }}"
+
+        - name: (Check - CIS 3.12) - Evaluar cumplimiento
+          ansible.builtin.set_fact:
+            cis_3_12_compliant_initial: "{{ non_allowed_accounts | select('match', '^[^,]+,') | list | length == 0 }}"
+            cis_3_12_needs_remediation: "{{ non_allowed_accounts | select('match', '^[^,]+,') | list | length > 0 }}"
+
+        - name: (Check - CIS 3.12) - Mostrar resultado de verificación
+          ansible.builtin.debug:
+            msg:
+              - "Cumplimiento: {{ 'Conforme' if cis_3_12_compliant_initial else 'No Conforme' }}"
+              - "{{ 'No se encontraron cuentas no permitidas con rol SYSADMIN'
+                if cis_3_12_compliant_initial else 'Se encontraron cuentas no permitidas con rol SYSADMIN' }}"
+
+    # BLOQUE PARA MODO ASSESSMENT: establecer variables finales sin instrucciones de remediación
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales en modo evaluación
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 3.12) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_3_12_compliant_final: "{{ cis_3_12_compliant_initial }}"
+            cis_3_12_was_remediated: false
+            cis_3_12_manual_remediation_required: "{{ not cis_3_12_compliant_initial }}"
+
+    # La remediación para este control es manual e informativa
+    - name: Fase 1 (Remediación Informativa) - Instrucciones para limitar permisos SYSADMIN
+      when: cis_3_12_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Note - CIS 3.12) - Mostrar mensaje de remediación informativa
+          ansible.builtin.debug:
+            msg:
+              - "ACCIÓN MANUAL REQUERIDA: El rol SYSADMIN debe estar limitado a cuentas administrativas o incorporadas."
+              - "Las siguientes cuentas no permitidas tienen el rol SYSADMIN y deberían ser revisadas:"
+              - "{{ non_allowed_accounts }}"
+              - "Para remediar, evalúe cada cuenta y ejecute el siguiente comando para las que no deben tener el rol SYSADMIN:"
+              - "ALTER SERVER ROLE sysadmin DROP MEMBER [nombre_cuenta];"
+              - "Nota: Evalúe cuidadosamente el impacto antes de remover estos permisos, ya que puede afectar aplicaciones y procesos."
+
+        # Variables finales para el reporte
+        - name: (Note - CIS 3.12) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_3_12_compliant_final: false
+            cis_3_12_was_remediated: false
+            cis_3_12_manual_remediation_required: true
+
+    # BLOQUE: cuando no se requiere remediación
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_3_12_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 3.12) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_3_12_compliant_final: true
+            cis_3_12_was_remediated: false
+            cis_3_12_manual_remediation_required: false
+
+# Agregar los resultados a la lista global
+- name: Agregar resultados de limitación de rol SYSADMIN a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_3_12] }}"
+  vars:
+    instance_result_cis_3_12:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_3_12:
+        cis_id: "CIS 3.12"
+        parametro: "Limitación del rol SYSADMIN"
+        description: "Asegúrese de que la función «SYSADMIN» esté limitada a las cuentas administrativas o incorporadas."
+        sysadmin_accounts_info:
+          service_accounts: "{{ service_accounts | default([]) }}"
+          non_allowed_accounts: "{{ non_allowed_accounts | default([]) }}"
+        verificacion: >-
+          Ejecute el script de verificación para identificar cuentas con rol SYSADMIN que no son cuentas de servicio permitidas.
+        implementacion: >-
+          Elimine todas las cuentas de SQL Server no permitidas a las que se haya concedido la función SYSADMIN.
+        nota: >-
+          El rol SYSADMIN es el rol más privilegiado a nivel de servidor en SQL Server.
+          Ciertas cuentas de servicio como:
+          <br>- NT SERVICE\SQLWriter
+          <br>- NT SERVICE\Winmgmt
+          <br>- NT SERVICE\MSSQLSERVER
+          <br>- NT SERVICE\SQLSERVERAGENT
+          están permitidas.
+        compliant_initial: "{{ cis_3_12_compliant_initial | default(false) }}"
+        compliant_final: "{{ cis_3_12_compliant_final | default(false) }}"
+        was_remediated: "{{ cis_3_12_was_remediated | default(false) }}"
+        manual_remediation_required: "{{ cis_3_12_manual_remediation_required | default(true) }}"

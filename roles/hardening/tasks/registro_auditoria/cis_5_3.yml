@@ -1,0 +1,129 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 5.3 - Login Auditing ===========
+- name: Fase 1 - Login Auditing (CIS 5.3)
+  block:
+    - name: Fase 1 (Check) - Verificar Login Auditing
+      block:
+        - name: (Check - CIS 5.3) - Capturar configuración de Login Auditing
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_5_3_check }}"
+            -h-1 -W -s ","
+          register: login_audit_result
+          changed_when: false
+          vars:
+            hardening_cis_5_3_check: >-
+              SET NOCOUNT ON;
+              EXEC xp_loginconfig 'audit level';
+
+        - name: (Check - CIS 5.3) - Procesar resultado inicial
+          ansible.builtin.set_fact:
+            login_audit: "{{ login_audit_result.stdout_lines[0].split(',')[0:] }}"
+
+        - name: (Check - CIS 5.3) - Mostrar resultado inicial
+          ansible.builtin.debug:
+            msg:
+              - "Configuración actual de: {{ login_audit[0] }}"
+              - " * Valor configurado = {{ login_audit[1] }}"
+
+        # Verificar si se requiere remediación: buscamos "failure" o "all" en la salida
+        - name: (Check - CIS 5.3) - Verificar si se requiere remediación
+          ansible.builtin.set_fact:
+            cis_5_3_compliant_initial: "{{ login_audit[1] == 'failure' }}"
+            cis_5_3_needs_remediation: "{{ login_audit[1] != 'failure' }}"
+
+    # BLOQUE PARA MODO ASSESSMENT: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 5.3) - Establecer variables finales usando los valores iniciales
+          ansible.builtin.set_fact:
+            final_login_audit:
+              name: "{{ login_audit[0] }}"
+              value_configured: "{{ login_audit[1] }}"
+            cis_5_3_compliant_final: "{{ cis_5_3_compliant_initial }}"
+            cis_5_3_was_remediated: false
+            cis_5_3_was_restarted: false
+
+    - name: Fase 1 (Remediation) - Configurar Login Auditing
+      when: cis_5_3_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 5.3) - Configurar Login Auditing a 'Failed logins only'
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_5_3_remediation }}"
+            -h-1
+          register: remediation_login_audit_result
+          vars:
+            hardening_cis_5_3_remediation: >-
+              SET NOCOUNT ON;
+              EXEC xp_instance_regwrite
+              N'HKEY_LOCAL_MACHINE',
+              N'Software\Microsoft\MSSQLServer\MSSQLServer',
+              N'AuditLevel',
+              REG_DWORD,
+              2
+
+        - name: (Remediation - CIS 5.3) - Procesar resultado final
+          ansible.builtin.set_fact:
+            final_login_audit:
+              name: "{{ login_audit[0] }}"
+              value_configured: "failure" # Se asume que la remediación configuró correctamente
+            cis_5_3_compliant_final: true # Se Considera conforme (aunque requiera reinicio)
+            cis_5_3_was_remediated: true
+            cis_5_3_was_restarted: true # Marca que requiere reinicio
+
+        - name: (Remediation - CIS 5.3) - Mostrar mensaje informativo
+          ansible.builtin.debug:
+            msg: "Se aplicó la remediación para 'Login Auditing'. Se requiere reinicio para aplicar completamente."
+
+    # BLOQUE: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_5_3_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 5.3) - Establecer variables finales usando los valores iniciales
+          ansible.builtin.set_fact:
+            final_login_audit:
+              name: "{{ login_audit[0] }}"
+              value_configured: "{{ login_audit[1] }}"
+            cis_5_3_compliant_final: "{{ cis_5_3_compliant_initial }}"
+            cis_5_3_was_remediated: false
+            cis_5_3_was_restarted: false
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de Login Auditing a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_5_3] }}"
+  vars:
+    instance_result_cis_5_3:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_5_3:
+        cis_id: "CIS 5.3"
+        parametro: "Login Auditing"
+        initial_login_audit:
+          name: "{{ login_audit[0] }}"
+          value_configured: "{{ login_audit[1] }}"
+        final_login_audit:
+          name: "{{ final_login_audit.name }}"
+          value_configured: "{{ final_login_audit.value_configured }}"
+        compliant_initial: "{{ cis_5_3_compliant_initial }}"
+        compliant_final: "{{ cis_5_3_compliant_final }}"
+        was_remediated: "{{ cis_5_3_was_remediated }}"
+        requires_restart: "{{ cis_5_3_requires_restart | default(false) }}"

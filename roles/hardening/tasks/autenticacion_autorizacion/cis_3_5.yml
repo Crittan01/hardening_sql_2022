@@ -1,0 +1,204 @@
+---
+# =========== CIS 3.5 - Cuenta de servicio SQL no es administrador ===========
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+        sql_service_name: "MSSQLSERVER"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+        sql_service_name: "MSSQL${{ hardening_current_instance }}"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con servicio: {{ sql_service_name }}"
+
+- name: Fase 1 - Verificar cuenta de servicio SQL (CIS 3.5)
+  block:
+    - name: Fase 1 (Check) - Obtener información de la cuenta de servicio SQL
+      block:
+        - name: (Check - CIS 3.5) - Obtener información de servicio de SQL Server
+          ansible.windows.win_service_info:
+            name: "{{ sql_service_name }}"
+          register: sql_service_info
+          failed_when: false
+
+        - name: (Check - CIS 3.5) - Verificar si el servicio existe
+          ansible.builtin.set_fact:
+            service_info: "{{ sql_service_info.services | selectattr('name', 'equalto', sql_service_name) | first | default({}) }}"
+            service_exists: "{{ (sql_service_info.services | selectattr('name', 'equalto', sql_service_name) | list | length) > 0 }}"
+
+        - name: DEBUG
+          ansible.builtin.debug:
+            msg:
+              - "service_info: {{ service_info }}"
+              - "service_exists: {{ service_exists }}"
+
+        - name: (Check - CIS 3.5) - Mostrar ADVERTENCIA si el servicio no existe
+          ansible.builtin.debug:
+            msg: "¡ADVERTENCIA! El servicio {{ sql_service_name }} no existe en este servidor."
+          when: not service_exists
+
+        # Obtener la cuenta de servicio solo si existe
+        - name: (Check - CIS 3.5) - Obtener cuenta de servicio
+          ansible.builtin.set_fact:
+            service_account: "{{ service_info.username if service_exists else 'N/A' }}"
+
+        - name: (Check - CIS 3.5) - Mostrar cuenta de servicio
+          ansible.builtin.debug:
+            msg: "Cuenta de servicio para {{ sql_service_name }}: {{ service_account }}"
+          when: service_exists
+
+        # Si el servicio no existe, marcar como no conforme con explicación
+        - name: (Check - CIS 3.5) - Establecer estado cuando el servicio no existe
+          ansible.builtin.set_fact:
+            is_localsystem: false
+            is_admin_member: false
+            cis_3_5_compliant_initial: false
+            cis_3_5_details: "El servicio SQL Server no existe o no se pudo detectar"
+          when: not service_exists
+
+        # Verificar si es LocalSystem solo si el servicio existe
+        - name: (Check - CIS 3.5) - Verificar si es LocalSystem
+          ansible.builtin.set_fact:
+            is_localsystem: "{{ (service_account == 'LocalSystem' or service_account == 'NT AUTHORITY\\SYSTEM') }}"
+          when: service_exists
+
+        # Verificar si la cuenta es miembro del grupo Administradores
+        - name: (Check - CIS 3.5) - Verificar si la cuenta es miembro del grupo Administradores
+          ansible.windows.win_shell: |
+            # Obtener los miembros del grupo Administradores
+            $admins = Get-LocalGroupMember -Group "Administrators" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+
+            # Obtener la cuenta de servicio de SQL Server
+            $serviceAccount = '{{ service_account }}'
+
+            # Verificación para determinar si la cuenta de servicio es miembro del grupo Administradores
+            $isMember = $admins -contains $serviceAccount
+
+            # Manejo de variantes de formato para NT SERVICE/ vs NT SERVICE\
+            if (-not $isMember -and $serviceAccount -like "NT Service\*") {
+                $altServiceAccount = $serviceAccount.Replace("NT Service\", "NT SERVICE\")
+                $isMember = $admins -contains $altServiceAccount
+            }
+
+            @{
+                "is_admin" = $isMember
+                "admin_group_members" = ($admins -join ",")
+            } | ConvertTo-Json -Compress
+          register: admin_check_result
+          failed_when: false
+          changed_when: false
+          when: service_exists
+
+        - name: (Check - CIS 3.5) - Procesar resultado de verificación
+          ansible.builtin.set_fact:
+            admin_check:
+              "{{ admin_check_result.stdout | from_json if admin_check_result is defined
+              and admin_check_result.stdout is defined else {'is_admin': false, 'admin_group_members': ''} }}"
+            is_admin_member:
+              "{{ (admin_check_result.stdout | from_json).is_admin | default(false) if admin_check_result is defined
+              and admin_check_result.stdout is defined else false }}"
+          when: service_exists
+          failed_when: false
+
+        # Evaluar cumplimiento general (no debe ser LocalSystem ni miembro de Administradores)
+        - name: (Check - CIS 3.5) - Evaluar cumplimiento cuando el servicio existe
+          ansible.builtin.set_fact:
+            cis_3_5_compliant_initial: "{{ not is_localsystem and not is_admin_member }}"
+            cis_3_5_details: "{{
+              'Cuenta LocalSystem' if is_localsystem
+              else
+              ('Miembro del grupo Administradores' if is_admin_member else
+              'Cuenta con privilegios adecuados') }}"
+          when: service_exists
+
+        - name: (Check - CIS 3.5) - Mostrar resultado de evaluación
+          ansible.builtin.debug:
+            msg:
+              - "Evaluación CIS 3.5 para {{ hardening_current_instance }}:"
+              - "Cuenta de servicio: {{ service_account }}"
+              - "¿Es LocalSystem?: {{ is_localsystem }}"
+              - "¿Es miembro de Administradores?: {{ is_admin_member }}"
+              - "Cumplimiento: {{ cis_3_5_compliant_initial }}"
+              - "Detalle: {{ cis_3_5_details }}"
+
+    # La remediación para este control es manual
+    - name: Fase 1 (Nota de Remediación) - Instrucciones para configuración de cuenta de servicio
+      when: not cis_3_5_compliant_initial
+      block:
+        - name: (Note - CIS 3.5) - Mostrar mensaje de remediación manual cuando el servicio no existe
+          ansible.builtin.debug:
+            msg:
+              - "ACCIÓN MANUAL REQUERIDA: El servicio SQL Server no se encontró con el nombre esperado: {{ sql_service_name }}"
+              - "Verifique que el servicio esté instalado correctamente y que tenga el nombre esperado."
+          when: not service_exists
+
+        - name: (Note - CIS 3.5) - Mostrar mensaje de remediación manual cuando la cuenta tiene privilegios excesivos
+          ansible.builtin.debug:
+            msg:
+              - "REMEDIACIÓN MANUAL REQUERIDA: La cuenta de servicio SQL Server tiene privilegios excesivos."
+              - "Acción recomendada:"
+              - "1. Abra SQL Server Configuration Manager"
+              - "2. Navegue a 'SQL Server Services'"
+              - "3. Haga clic derecho en el servicio SQL Server ({{ sql_service_name }}) y seleccione 'Propiedades'"
+              - "4. En la pestaña 'Iniciar sesión', cambie la cuenta a una con menos privilegios"
+              - "5. No utilice la cuenta del sistema local (LocalSystem)"
+              - "6. Asegúrese de que la nueva cuenta no sea miembro del grupo Administradores local"
+              - "Nota: Utilice siempre SQL Server Configuration Manager para cambiar la cuenta de servicio"
+          when: service_exists
+
+        # Variables finales para el reporte
+        - name: (Note - CIS 3.5) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_3_5_compliant_final: false
+            cis_3_5_was_remediated: false
+            cis_3_5_manual_remediation_required: true
+
+    # BLOQUE: cuando no se requiere remediación
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: cis_3_5_compliant_initial
+      block:
+        - name: (No Remediation - CIS 3.5) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_3_5_compliant_final: true
+            cis_3_5_was_remediated: false
+            cis_3_5_manual_remediation_required: false
+
+# Agregar los resultados a la lista global
+- name: Agregar resultados de cuenta de servicio SQL a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_3_5] }}"
+  vars:
+    instance_result_cis_3_5:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_3_5:
+        cis_id: "CIS 3.5"
+        parametro: "Cuenta de servicio SQL no es administrador"
+        description: "Asegúrese de que la cuenta de servicio MSSQL del servidor SQL no es un administrador."
+        verificacion_info:
+          service_exists: "{{ service_exists | default(false) }}"
+          cuenta_servicio: "{{ service_account | default('N/A') }}"
+          es_localsystem: "{{ is_localsystem | default(false) }}"
+          es_admin: "{{ is_admin_member | default(false) }}"
+          detalles: "{{ cis_3_5_details | default('No verificado') }}"
+        verificacion: >-
+          Compruebe que la cuenta de servicio (en caso de una cuenta local o AD) y el SID de servicio
+          no son miembros del grupo Administradores de Windows.
+        implementacion: >-
+          En el caso de que se utilice LocalSystem, utilice SQL Server Configuration Manager para
+          cambiar a una cuenta con menos privilegios. De lo contrario, elimine la cuenta o el SID
+          de servicio del grupo Administradores.
+        nota: >-
+          Siempre se debe utilizar la herramienta SQL Server Configuration Manager para cambiar la cuenta
+          de servicio de SQL Server. Esto garantizará que la cuenta tenga los privilegios necesarios.
+        compliant_initial: "{{ cis_3_5_compliant_initial | default(false) }}"
+        compliant_final: "{{ cis_3_5_compliant_final | default(cis_3_5_compliant_initial | default(false)) }}"
+        was_remediated: "{{ cis_3_5_was_remediated | default(false) }}"
+        manual_remediation_required: "{{ cis_3_5_manual_remediation_required | default(false) }}"

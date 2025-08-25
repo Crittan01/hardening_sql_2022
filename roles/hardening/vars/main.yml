@@ -1,0 +1,88 @@
+---
+# vars file for roles/hardening
+
+# Rutas a los scripts SQL
+# hardening_sql_path: C:\temp\ansible\Hardening_SQL
+
+# Usuario Instancia
+hardening_ansible_usr: "ansible"
+hardening_ansible_pwd: "ansible123"
+hardening_sql_allow_restart: false
+
+hardening_sql_user: "ansible"
+hardening_sql_password: "ansible123"
+# hardening_cis_2_14_new_name: "da"
+# hardening_cis_2_16_new_name: "da_temp" # Nuevo nombre
+
+# Scripts de verificación
+# hardening_cis_1_1_check: "{{ hardening_sql_path }}\\CIS_1_1.sql"
+# hardening_cis_2_1_check: "{{ hardening_sql_path }}\\CIS_2_1.sql"
+# hardening_cis_2_2_check_strict: "{{ hardening_sql_path }}\\CIS_2_2_check_strict.sql"
+# hardening_cis_2_2_check_enabled: "{{ hardening_sql_path }}\\CIS_2_2_check_enabled.sql"
+# hardening_cis_2_3_check: "{{ hardening_sql_path }}\\CIS_2_3.sql"
+# hardening_cis_2_4_check: "{{ hardening_sql_path }}\\CIS_2_4.sql"
+# hardening_cis_2_5_check: "{{ hardening_sql_path }}\\CIS_2_5.sql"
+# hardening_cis_2_6_check: "{{ hardening_sql_path }}\\CIS_2_6.sql"
+# hardening_cis_2_7_check: "{{ hardening_sql_path }}\\CIS_2_7.sql"
+# hardening_cis_2_8_check: "{{ hardening_sql_path }}\\CIS_2_8.sql"
+# hardening_cis_2_9_check: "{{ hardening_sql_path }}\\CIS_2_9.sql"
+# hardening_cis_2_11_check: "{{ hardening_sql_path }}\\CIS_2_11.sql"
+# hardening_cis_2_12_check: "{{ hardening_sql_path }}\\CIS_2_12.sql"
+# hardening_cis_2_13_check: "{{ hardening_sql_path }}\\CIS_2_13.sql"
+# hardening_cis_2_14_check: "{{ hardening_sql_path }}\\CIS_2_14.sql"
+# hardening_cis_2_15_check: "{{ hardening_sql_path }}\\CIS_2_15.sql"
+# hardening_cis_2_16_check: "{{ hardening_sql_path }}\\CIS_2_16.sql"
+# hardening_cis_2_17_check: "{{ hardening_sql_path }}\\CIS_2_17.sql"
+# hardening_cis_3_1_check: "{{ hardening_sql_path }}\\CIS_3_1.sql"
+# hardening_cis_3_2_check: "{{ hardening_sql_path }}\\CIS_3_2.sql"
+# hardening_cis_3_3_check: "{{ hardening_sql_path }}\\CIS_3_3.sql"
+# hardening_cis_3_4_check: "{{ hardening_sql_path }}\\CIS_3_4.sql"
+# hardening_cis_3_8_check: "{{ hardening_sql_path }}\\CIS_3_8.sql"
+# hardening_cis_3_9_check: "{{ hardening_sql_path }}\\CIS_3_9.sql"
+# hardening_cis_3_10_check: "{{ hardening_sql_path }}\\CIS_3_10.sql"
+# hardening_cis_3_11_check: "{{ hardening_sql_path }}\\CIS_3_11.sql"
+# hardening_cis_3_13_check: "{{ hardening_sql_path }}\\CIS_3_13.sql"
+# hardening_cis_4_1_check: "{{ hardening_sql_path }}\\CIS_4_1.sql"
+# hardening_cis_4_2_check: "{{ hardening_sql_path }}\\CIS_4_2.sql"
+# hardening_cis_4_3_check: "{{ hardening_sql_path }}\\CIS_4_3.sql"
+# hardening_cis_5_2_check: "{{ hardening_sql_path }}\\CIS_5_2.sql"
+# hardening_cis_5_3_check: "{{ hardening_sql_path }}\\CIS_5_3.sql"
+# hardening_cis_5_4_check: "{{ hardening_sql_path }}\\CIS_5_4.sql"
+# hardening_cis_6_2_check: "{{ hardening_sql_path }}\\CIS_6_2.sql"
+# hardening_cis_7_1_check: "{{ hardening_sql_path }}\\CIS_7_1.sql"
+# hardening_cis_7_2_check: "{{ hardening_sql_path }}\\CIS_7_2.sql"
+#
+# # Scripts de remediación
+# hardening_cis_2_1_remediation: "{{ hardening_sql_path }}\\CIS_2_1_remediation.sql"
+# hardening_cis_2_2_remediation: "{{ hardening_sql_path }}\\CIS_2_2_remediation.sql"
+# hardening_cis_2_3_remediation: "{{ hardening_sql_path }}\\CIS_2_3_remediation.sql"
+# hardening_cis_2_4_remediation: "{{ hardening_sql_path }}\\CIS_2_4_remediation.sql"
+# hardening_cis_2_5_remediation: "{{ hardening_sql_path }}\\CIS_2_5_remediation.sql"
+# hardening_cis_2_6_remediation: "{{ hardening_sql_path }}\\CIS_2_6_remediation.sql"
+# hardening_cis_2_7_remediation: "{{ hardening_sql_path }}\\CIS_2_7_remediation.sql"
+# hardening_cis_2_8_remediation: "{{ hardening_sql_path }}\\CIS_2_8_remediation.sql"
+# hardening_cis_2_9_remediation: "{{ hardening_sql_path }}\\CIS_2_9_remediation.sql"
+# # hardening_cis_2_11_remediation
+# hardening_cis_2_12_remediation: "{{ hardening_sql_path }}\\CIS_2_12_remediation.sql"
+# hardening_cis_2_13_remediation: "{{ hardening_sql_path }}\\CIS_2_13_remediation.sql"
+# hardening_cis_2_14_remediation: "{{ hardening_sql_path }}\\CIS_2_14_remediation.sql"
+# hardening_cis_2_15_remediation: "{{ hardening_sql_path }}\\CIS_2_15_remediation.sql"
+# hardening_cis_2_16_remediation: "{{ hardening_sql_path }}\\CIS_2_16_remediation.sql"
+# hardening_cis_2_17_remediation: "{{ hardening_sql_path }}\\CIS_2_17_remediation.sql"
+# hardening_cis_3_1_remediation: "{{ hardening_sql_path }}\\CIS_3_1_remediation.sql"
+# hardening_cis_3_2_remediation: "{{ hardening_sql_path }}\\CIS_3_2_remediation.sql"
+# hardening_cis_3_3_remediation: "{{ hardening_sql_path }}\\CIS_3_3_remediation.sql"
+# # hardening_cis_3_4_remediation
+# hardening_cis_3_8_remediation: "{{ hardening_sql_path }}\\CIS_3_8_remediation.sql"
+# hardening_cis_3_9_remediation: "{{ hardening_sql_path }}\\CIS_3_9_remediation.sql"
+# hardening_cis_3_10_remediation: "{{ hardening_sql_path }}\\CIS_3_10_remediation.sql"
+# hardening_cis_3_11_remediation: "{{ hardening_sql_path }}\\CIS_3_11_remediation.sql"
+# hardening_cis_4_1_remediation: "{{ hardening_sql_path }}\\CIS_4_1_remediation.sql"
+# hardening_cis_4_2_remediation: "{{ hardening_sql_path }}\\CIS_4_2_remediation.sql"
+# hardening_cis_4_3_remediation: "{{ hardening_sql_path }}\\CIS_4_3_remediation.sql"
+# hardening_cis_5_2_remediation: "{{ hardening_sql_path }}\\CIS_5_2_remediation.sql"
+# hardening_cis_5_3_remediation: "{{ hardening_sql_path }}\\CIS_5_3_remediation.sql"
+# hardening_cis_5_4_remediation: "{{ hardening_sql_path }}\\CIS_5_4_remediation.sql"
+# hardening_cis_6_2_remediation: "{{ hardening_sql_path }}\\CIS_6_2_remediation.sql"
+# hardening_cis_7_1_remediation: "{{ hardening_sql_path }}\\CIS_7_1_remediation.sql"
+# hardening_cis_7_2_remediation: "{{ hardening_sql_path }}\\CIS_7_2_remediation.sql"

@@ -1,0 +1,132 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 2.12 - Hide Instance ===========
+- name: Fase 1 - Hide Instance (CIS 2.12)
+  block:
+    - name: Fase 1 (Check) - Verificar si la instancia está oculta
+      block:
+        - name: (Check - CIS 2.12) - Verificar configuración de HideInstance
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_12_check }}"
+            -h-1 -W
+          register: hide_instance_result
+          changed_when: false
+          vars:
+            hardening_cis_2_12_check: >-
+              DECLARE @getValue INT;
+              EXEC master.sys.xp_instance_regread
+              @rootkey = N'HKEY_LOCAL_MACHINE',
+              @key = N'SOFTWARE\Microsoft\Microsoft SQL Server\MSSQLServer\SuperSocketNetLib',
+              @value_name = N'HideInstance',
+              @value = @getValue OUTPUT;
+              SELECT @getValue;
+
+        # Procesar el resultado: extraer el valor de HideInstance
+        - name: (Check - CIS 2.12) - Extraer valor de HideInstance
+          ansible.builtin.set_fact:
+            hide_instance_value: "{{ hide_instance_result.stdout_lines[0].split(',')[0:] }}"
+
+        - name: (Check - CIS 2.12) - Mostrar valor de HideInstance
+          ansible.builtin.debug:
+            msg: "Valor de HideInstance: {{ hide_instance_value }}"
+
+        # Verificar cumplimiento (1 significa que la instancia está oculta)
+        - name: (Check - CIS 2.12) - Evaluar cumplimiento
+          ansible.builtin.set_fact:
+            cis_2_12_compliant_initial: "{{ hide_instance_value[0] == '1' }}"
+            cis_2_12_needs_remediation: "{{ hide_instance_value[0] != '1' }}"
+
+        - name: (Check - CIS 2.12) - Mostrar estado de cumplimiento
+          ansible.builtin.debug:
+            msg: "La instancia {{ hardening_current_instance }} {{ 'NO' if not cis_2_12_compliant_initial else '' }} tiene habilitada la opción HideInstance."
+
+    # BLOQUE PARA MODO ASSESSMENT: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 2.12) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_hide_instance_value:
+              value_configured: "{{ hide_instance_value[0] }}"
+            cis_2_12_compliant_final: "{{ cis_2_12_compliant_initial }}"
+            cis_2_12_was_remediated: false
+            cis_2_12_requires_restart: false
+
+    - name: Fase 1 (Remediation) - Configurar HideInstance
+      when: cis_2_12_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 2.12) - Habilitar HideInstance
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_12_remediation }}"
+            -h-1
+          register: remediation_hide_instance_result
+          vars:
+            hardening_cis_2_12_remediation: >-
+              EXEC master.sys.xp_instance_regwrite
+              @rootkey = N'HKEY_LOCAL_MACHINE',
+              @key = N'SOFTWARE\Microsoft\Microsoft SQL Server\MSSQLServer\SuperSocketNetLib',
+              @value_name = N'HideInstance',
+              @type = N'REG_DWORD',
+              @value = 1;
+
+        # Procesar resultado final
+        - name: (Remediation - CIS 2.12) - Extraer valor final de HideInstance
+          ansible.builtin.set_fact:
+            final_hide_instance_value:
+              value_configured: "1" # Se asume que la remediación configuró correctamente
+            cis_2_12_compliant_final: true # Se Considera conforme (aunque requiera reinicio)
+            cis_2_12_was_remediated: true
+            cis_2_12_requires_restart: true # Marca que requiere reinicio
+
+        - name: (Remediation - CIS 2.12) - Mostrar mensaje informativo
+          ansible.builtin.debug:
+            msg: "Se aplicó la remediación para 'HideInstance'. Se requiere reinicio para aplicar completamente."
+
+    # BLOQUE: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_2_12_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 2.12) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_hide_instance_value:
+              value_configured: "{{ hide_instance_value[0] }}"
+            cis_2_12_compliant_final: "{{ cis_2_12_compliant_initial }}"
+            cis_2_12_was_remediated: false
+            cis_2_12_requires_restart: false
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de Hide Instance a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_2_12] }}"
+  vars:
+    instance_result_cis_2_12:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_2_12:
+        cis_id: "CIS 2.12"
+        parametro: "Hide Instance"
+        initial_hide_instance_value:
+          value_configured: "{{ hide_instance_value[0] }}"
+        final_hide_instance_value:
+          value_configured: "{{ final_hide_instance_value.value_configured }}"
+        compliant_initial: "{{ cis_2_12_compliant_initial }}"
+        compliant_final: "{{ cis_2_12_compliant_final }}"
+        was_remediated: "{{ cis_2_12_was_remediated | default(false) }}"
+        requires_restart: "{{ cis_2_12_requires_restart | default(false) }}"

@@ -1,0 +1,60 @@
+---
+# Este archivo se incluye en un bucle para cada base de datos con problemas
+- name: (Remediation - CIS 3.3) - Obtener usuarios huérfanos para {{ current_db }}
+  ansible.builtin.set_fact:
+    orphaned_users: "{{ orphaned_users_by_db[current_db] | default([]) }}"
+
+- name: (Remediation - CIS 3.3) - Extraer nombres de usuarios huérfanos
+  ansible.builtin.set_fact:
+    orphaned_users_names: []
+
+- name: (Remediation - CIS 3.3) - Procesar cada usuario huérfano
+  ansible.builtin.set_fact:
+    orphaned_users_names: "{{ orphaned_users_names + [user_line.split()[2]] }}"
+  loop: "{{ orphaned_users }}"
+  loop_control:
+    loop_var: user_line
+
+# Filtrar usuarios excluyendo 'dbo' (seguridad adicional)
+- name: (Remediation - CIS 3.3) - Filtrar usuarios excluyendo 'dbo'
+  ansible.builtin.set_fact:
+    orphaned_users_names_filtered: "{{ orphaned_users_names | reject('equalto', 'dbo') | list }}"
+
+- name: (Remediation - CIS 3.3) - DEBUG - Mostrar nombres de usuarios huérfanos (filtrados)
+  ansible.builtin.debug:
+    var: orphaned_users_names_filtered
+    verbosity: 1
+
+- name: (Remediation - CIS 3.3) - Eliminar cada usuario huérfano en {{ current_db }}
+  when: orphaned_users_names_filtered | length > 0
+  block:
+    - name: (Remediation - CIS 3.3) - DROP USER para {{ user_item }}
+      ansible.windows.win_shell: >-
+        sqlcmd {{ sql_connection }}
+        -d "{{ current_db }}"
+        -Q "{{ hardening_cis_3_3_remediation }}"
+        -h-1 -W
+      register: drop_user_result
+      failed_when: false
+      loop: "{{ orphaned_users_names_filtered }}"
+      loop_control:
+        loop_var: user_item
+        label: "{{ user_item }}"
+      vars:
+        hardening_cis_3_3_remediation: >-
+          SET NOCOUNT ON; DROP USER [{{ user_item }}];
+
+    - name: (Remediation - CIS 3.3) - Actualizar usuarios remediados
+      ansible.builtin.set_fact:
+        orphaned_users_remediated: "{{ orphaned_users_remediated + [{'database': current_db, 'user': drop_item.user_item}] }}"
+        databases_remediated: "{{ databases_remediated | default([]) | union([current_db]) | list }}"
+      loop: "{{ drop_user_result.results }}"
+      loop_control:
+        loop_var: drop_item
+        label: "{{ drop_item.user_item }}"
+      when: drop_item.rc == 0
+
+- name: (Remediation - CIS 3.3) - Informar exclusión de 'dbo'
+  ansible.builtin.debug:
+    msg: "Usuario 'dbo' excluido de la remediación en {{ current_db }} (si estaba presente)"
+  when: orphaned_users_names | select('equalto', 'dbo') | list | length > 0

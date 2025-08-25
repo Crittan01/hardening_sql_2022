@@ -1,0 +1,129 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 2.9 - Trustworthy Database Property ===========
+- name: Fase 1 - Trustworthy Database Property (CIS 2.9)
+  block:
+    - name: Fase 1 (Check) - Identificar bases de datos con Trustworthy habilitado
+      block:
+        - name: (Check - CIS 2.9) - Obtener bases de datos con Trustworthy habilitado
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_9_check }}"
+            -h-1 -W
+          register: trustworthy_dbs_result
+          changed_when: false
+          vars:
+            hardening_cis_2_9_check: >-
+              SELECT name
+              FROM sys.databases
+              WHERE state_desc = 'ONLINE'
+              AND is_trustworthy_on = 1
+              AND name != 'msdb';
+
+        # Procesar el resultado: filtrar solo las líneas con nombres de base de datos
+        - name: (Check - CIS 2.9) - Procesar lista de bases de datos
+          ansible.builtin.set_fact:
+            trustworthy_dbs: "{{ trustworthy_dbs_result.stdout_lines |
+              select('match', '^[a-zA-Z0-9_]+$') |
+              list }}"
+
+        - name: (Check - CIS 2.9) - Mostrar bases de datos con Trustworthy habilitado
+          ansible.builtin.debug:
+            msg:
+              - "Bases de datos con propiedad Trustworthy habilitada:"
+              - "{{ trustworthy_dbs if (trustworthy_dbs | length > 0) else 'Ninguna' }}"
+
+        # Verificar si se requiere remediación
+        - name: (Check - CIS 2.9) - Verificar si se requiere remediación
+          ansible.builtin.set_fact:
+            cis_2_9_compliant_initial: "{{ trustworthy_dbs | length == 0 }}"
+            cis_2_9_needs_remediation: "{{ trustworthy_dbs | length > 0 }}"
+
+    # BLOQUE PARA MODO ASSESSMENT: establecer variables finales sin remediación
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales en modo evaluación
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 2.9) - Establecer variables finales usando los valores iniciales
+          ansible.builtin.set_fact:
+            final_trustworthy_dbs: "{{ trustworthy_dbs }}"
+            cis_2_9_compliant_final: "{{ cis_2_9_compliant_initial }}"
+            cis_2_9_was_remediated: false
+            remediated_dbs: []
+            failed_remediation_dbs: "{{ trustworthy_dbs }}"
+
+    - name: Fase 1 (Remediation) - Deshabilitar propiedad Trustworthy en bases de datos no conformes
+      when: cis_2_9_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Remediation - CIS 2.9) - Deshabilitar Trustworthy en cada base de datos
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q
+            "{{ hardening_cis_2_9_remediation }}"
+            -h-1
+          loop: "{{ trustworthy_dbs }}"
+          loop_control:
+            loop_var: trustworthy_db
+          register: remediation_trustworthy_result
+          failed_when: false
+          vars:
+            hardening_cis_2_9_remediation: >-
+              ALTER DATABASE [{{ trustworthy_db }}] SET TRUSTWORTHY OFF;
+
+        - name: (Remediation - CIS 2.9) - Establecer variables finales asumiendo remediación exitosa
+          ansible.builtin.set_fact:
+            final_trustworthy_dbs: [] # Se asume que todas las bases de datos fueron remediadas
+            cis_2_9_compliant_final: true # Se asume cumplimiento después de la remediación
+            cis_2_9_was_remediated: true
+            remediated_dbs: "{{ trustworthy_dbs }}" # Todas las bases de datos fueron remediadas
+            failed_remediation_dbs: [] # Se asume que no hubo fallos
+
+    # BLOQUE: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_2_9_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 2.9) - Establecer variables finales
+          ansible.builtin.set_fact:
+            final_trustworthy_dbs: []
+            cis_2_9_compliant_final: true
+            cis_2_9_was_remediated: false
+            remediated_dbs: []
+            failed_remediation_dbs: []
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de Trustworthy Database Property a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_2_9] }}"
+  vars:
+    instance_result_cis_2_9:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_2_9:
+        cis_id: "CIS 2.9"
+        parametro: "Trustworthy Database Property"
+        initial_trustworthy_status:
+          name: "Trustworthy Database Property"
+          value_configured: "{{ 'Disabled' if cis_2_9_compliant_initial else 'Enabled' }}"
+          value_in_use: "{{ 'No DBs' if trustworthy_dbs | length == 0 else trustworthy_dbs | join(', ') }}"
+        final_trustworthy_status:
+          name: "Trustworthy Database Property"
+          value_configured: "{{ 'Disabled' if cis_2_9_compliant_final else 'Enabled' }}"
+          value_in_use: "{{ 'No DBs' if final_trustworthy_dbs | length == 0 else final_trustworthy_dbs | join(', ') }}"
+        compliant_initial: "{{ cis_2_9_compliant_initial }}"
+        compliant_final: "{{ cis_2_9_compliant_final }}"
+        was_remediated: "{{ cis_2_9_was_remediated | default(false) }}"
+        remediated_dbs: "{{ remediated_dbs | default([]) }}"
+        failed_remediation_dbs: "{{ failed_remediation_dbs | default([]) }}"

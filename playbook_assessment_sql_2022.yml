@@ -1,0 +1,222 @@
+---
+- name: Assessment de SQL Server 2022 CIS Brenchmark por Instancia
+  hosts: sqlservers
+  gather_facts: false
+  vars:
+    log_dir: "/tmp/ansible_hardening_sql"
+    # Modo assessment activo
+    assessment_mode: true
+    # Variable para almacenar los resultados de todas las instancias
+    instances_results: []
+    # Variable para controlar so se deben reinciiar las instancias
+    reiniciar_instancias: "NO"
+    # Lista de instancias a excluir (vacía por defecto)
+    excluded_instances: []
+    # Almacenar todas las instancias detectadas antes de exclusión
+    sql_instances_raw: []
+    # Versiones de SQL Server objetivo para el hardening (por defecto solo 2022)
+    sql_target_versions: "{{ sql_target_versions_var | default(['2022']) }}"
+    # Variable para controlar si se debe ser estricto con las versiones
+    sql_version_strict_mode: "{{ sql_version_strict_mode_var | default(true) }}"
+
+  pre_tasks:
+    - name: (PRE) - Recolectar Facts
+      ansible.builtin.setup:
+      delegate_to: server_ansible
+      tags: always
+
+    - name: (PRE) - Mostrar configuración de versiones objetivo
+      ansible.builtin.debug:
+        msg:
+          - "=== CONFIGURACIÓN DE VERSIONES ==="
+          - "Versiones SQL Server objetivo: {{ sql_target_versions | join(', ') }}"
+          - "Instancias excluidas manualmente: {{ excluded_instances | join(', ') if excluded_instances | length > 0 else 'Ninguna' }}"
+      tags: always
+
+    - name: (PRE) - Obtener usuario actual del server_ansible
+      ansible.builtin.shell: |
+        whoami
+      delegate_to: server_ansible
+      register: ansible_server_user
+      changed_when: false
+      tags: always
+
+    - name: (PRE) - Obtener grupo principal del usuario del server_ansible
+      ansible.builtin.shell: |
+        set -o pipefail
+        id -gn {{ ansible_server_user.stdout }}
+      delegate_to: server_ansible
+      register: grp_princ
+      changed_when: false
+      tags: always
+
+    - name: (PRE) - Crear directorio de logs
+      ansible.builtin.file:
+        path: "{{ log_dir }}"
+        state: directory
+        mode: "0755"
+        owner: "{{ ansible_server_user.stdout }}"
+        group: "{{ grp_princ.stdout }}"
+      delegate_to: server_ansible
+      tags: always
+
+    - name: (PRE) - Mostrar información del directorio creado
+      ansible.builtin.debug:
+        msg:
+          - "Directorio de logs creado: {{ log_dir }}"
+          - "Usuario propietario: {{ ansible_server_user.stdout }}"
+          - "Grupo propietario: {{ grp_princ.stdout }}"
+      tags: always
+
+  tasks:
+    - name: Incluir Role Detectar Instancias SQL Server
+      ansible.builtin.include_role:
+        name: detectar_instancias
+        apply:
+          tags: always
+      tags: always
+
+    # Mostrar mensaje cuando no hay instancias
+    - name: Mostrar mensaje cuando no hay instancias SQL Server en ejecución
+      ansible.builtin.debug:
+        msg: "No se detectaron instancias SQL en ejecución en este servidor. No se aplicarán controles de hardening."
+      when: not sql_instances_found | default(false) | bool
+      tags: always
+
+    # Procesar cada instancia individualmente (sólo si hay instancias)
+    - name: Incluir Role Hardening para cada instancia SQL Server
+      ansible.builtin.include_role:
+        name: hardening
+        apply:
+          tags: all
+      vars:
+        hardening_current_instance: "{{ item }}"
+        hardening_assessment_mode: "{{ assessment_mode }}"
+        hardening_sql_target_version: "{{ instance_versions[item] | default('unknown') }}"
+      loop: "{{ sql_instances }}"
+      loop_control:
+        label: "{{ item }} (SQL Server {{ instance_versions[item] | default('unknown') }})"
+      when: sql_instances_found | default(false) | bool
+      tags:
+        [
+          cis_1_1,
+          cis_1_2,
+          cis_2_1,
+          cis_2_2,
+          cis_2_3,
+          cis_2_4,
+          cis_2_5,
+          cis_2_6,
+          cis_2_7,
+          cis_2_8,
+          cis_2_9,
+          cis_2_10,
+          cis_2_11,
+          cis_2_12,
+          cis_2_13,
+          cis_2_14,
+          cis_2_15,
+          cis_2_16,
+          cis_2_17,
+          cis_3_1,
+          cis_3_2,
+          cis_3_3,
+          cis_3_4,
+          cis_3_5,
+          cis_3_6,
+          cis_3_7,
+          cis_3_8,
+          cis_3_9,
+          cis_3_10,
+          cis_3_11,
+          cis_3_12,
+          cis_3_13,
+          cis_4_1,
+          cis_4_2,
+          cis_4_3,
+          cis_5_1,
+          cis_5_2,
+          cis_5_3,
+          cis_5_4,
+          cis_6_1,
+          cis_6_2,
+          cis_7_1,
+          cis_7_2,
+        ]
+
+    # Generar reporte consolidado con todos los resultados
+    - name: Incluir Role Reporte SQL Server
+      ansible.builtin.include_role:
+        name: reporte
+        apply:
+          tags: always
+      vars:
+        reporte_assessment_mode: "{{ assessment_mode | default(false) }}"
+        reporte_all_instances: "{{ sql_instances | default([]) }}"
+        reporte_instances_data: "{{ instances_results | default([]) }}"
+        reporte_reinicio_flag: "{{ reiniciar_instancias }}"
+        reporte_excluded_instances: "{{ excluded_instances | default([]) }}"
+        reporte_total_instances: "{{ sql_instances_raw | default([]) }}"
+        reporte_excluded_by_version: "{{ excluded_by_version | default([]) }}"
+        reporte_instance_versions: "{{ instance_versions | default({}) }}"
+        reporte_target_versions: "{{ sql_target_versions }}"
+      when: sql_instances_found | default(false) | bool
+      tags: always
+
+    - name: Mostrar resumen consolidado de detección de instancias
+      ansible.builtin.debug:
+        msg:
+          - "╔════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗"
+          - "║                                        RESUMEN DE DETECCIÓN DE INSTANCIAS SQL SERVER                                   ║"
+          - "╚════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝"
+          - ""
+          - "DETECCIÓN GENERAL:"
+          - "└─ Instancias SQL Server detectadas: {{ sql_instances_raw | length }}"
+          - "└─ Lista: {{ sql_instances_raw | join(', ') if sql_instances_raw | length > 0 else 'Ninguna' }}"
+          - ""
+          - "FILTRADO POR VERSIÓN:"
+          - "└─ Versiones objetivo: {{ sql_target_versions | join(', ') }}"
+          - "└─ Instancias compatibles: {{ sql_instances_version_compatible | length }}"
+          - "└─ Lista compatibles: {{ sql_instances_version_compatible | join(', ') if sql_instances_version_compatible | length > 0 else 'Ninguna' }}"
+          - ""
+          - "EXCLUSIONES:"
+          - "└─ Excluidas manualmente: {{ (excluded_instances | intersect(sql_instances_raw)) | length }}"
+          - "└─ Lista manual: {{ (excluded_instances | intersect(sql_instances_raw)) | join(', ')
+            if (excluded_instances | intersect(sql_instances_raw)) | length > 0 else 'Ninguna' }}"
+          - "└─ Excluidas por versión: {{ excluded_by_version | length }}"
+          - "└─ Lista por versión: {{ excluded_by_version | join(', ') if excluded_by_version | length > 0 else 'Ninguna' }}"
+          - ""
+          - "RESULTADO FINAL:"
+          - "└─ Instancias a procesar: {{ sql_instances | length }}"
+          - "└─ Lista final: {{ sql_instances | join(', ') if sql_instances | length > 0 else 'Ninguna' }}"
+      tags: always
+
+    - name: Mostrar detalle de versiones por instancia
+      ansible.builtin.debug:
+        msg: "{{ item }}: SQL Server {{ instance_versions[item] }}{{ ' Compatible' if instance_versions[item] in sql_target_versions else ' Incompatible' }}"
+      loop: "{{ sql_instances_raw }}"
+      when: sql_instances_raw | length > 0
+      tags: always
+
+    # Mostrar mensaje cuando no hay instancias compatibles
+    - name: Mostrar mensaje cuando no hay instancias SQL Server compatibles
+      ansible.builtin.debug:
+        msg:
+          - "No se detectaron instancias SQL Server compatibles en este servidor."
+          - "└─ Versiones objetivo: {{ sql_target_versions | join(', ') }}"
+      when: not sql_instances_found | default(false) | bool
+      tags: always
+
+    # Mostrar advertencia si hay instancias pero fueron filtradas por versión
+    - name: Advertencia sobre instancias filtradas por versión
+      ansible.builtin.debug:
+        msg:
+          - ""
+          - "ADVERTENCIA: Se detectaron {{ sql_instances_raw | length }} instancias SQL Server en total,"
+          - "pero {{ excluded_by_version | default([]) | length }} fueron excluidas por tener versiones incompatibles."
+          - ""
+      when:
+        - sql_instances_raw | default([]) | length > 0
+        - excluded_by_version | default([]) | length > 0
+        - not sql_instances_found | default(false) | bool
+      tags: always

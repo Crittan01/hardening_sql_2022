@@ -1,0 +1,527 @@
+---
+# tasks file for roles/hardening
+
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  tags: always
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+- name: Detectar versión de SQL Server para cada instancia
+  ansible.windows.win_shell: |
+    sqlcmd {{ sql_connection }} -Q "SELECT SERVERPROPERTY('ProductVersion') as version,
+    SERVERPROPERTY('ProductLevel') as level, SERVERPROPERTY('Edition') as edition" -h-1 -W -s ","
+  register: sql_version_result
+  loop: "{{ sql_instances }}"
+  loop_control:
+    loop_var: current_instance
+  tags: always
+  changed_when: false
+
+- name: Extraer versión principal de SQL Server (2016, 2019, 2022, etc.)
+  ansible.builtin.set_fact:
+    sql_major_version: "{{ sql_version_result.results[0].stdout_lines[0].split(',')[0].split('.')[0] }}"
+  tags: always
+
+- name: Determinar versión completa para el reporte
+  ansible.builtin.set_fact:
+    sql_version: >-
+      {% if sql_major_version == '16' %}2022
+      {% elif sql_major_version == '15' %}2019
+      {% elif sql_major_version == '14' %}2017
+      {% elif sql_major_version == '13' %}2016
+      {% else %}{{ sql_major_version }}
+      {% endif %}
+  tags: always
+
+# CIS 1 - Instalación, actualizaciones y parches
+- name: Incluir CIS 1 - [1.1 Instalación, actualizaciones y parches - Últimas actualizaciones y parches]
+  ansible.builtin.include_tasks:
+    file: instalacion_actualizaciones_parches/cis_1_1.yml
+    apply:
+      tags:
+        - instalacion_actualizaciones_parches
+        - cis_1_1
+  tags:
+    - instalacion_actualizaciones_parches
+    - cis_1_1
+
+- name: Incluir CIS 1 - [1.2 Member Server de función única]
+  ansible.builtin.include_tasks:
+    file: instalacion_actualizaciones_parches/cis_1_2.yml
+    apply:
+      tags:
+        - instalacion_actualizaciones_parches
+        - cis_1_2
+  tags:
+    - instalacion_actualizaciones_parches
+    - cis_1_2
+
+# CIS 2 - Reducción del área de superficie
+- name: Incluir CIS 2 - [2.1 Reduccion de areas de superficie]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_1.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_1
+  tags:
+    - reduccion_superficie
+    - cis_2_1
+
+- name: Incluir CIS 2 - [2.2 Reduccion de areas de superficie - CLR Enabled]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_2.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_2
+  tags:
+    - reduccion_superficie
+    - cis_2_2
+
+- name: Incluir CIS 2 - [2.3 Reduccion de areas de superficie - Cross DB Ownership Chaining]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_3.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_3
+  tags:
+    - reduccion_superficie
+    - cis_2_3
+
+- name: Incluir CIS 2 - [2.4 Reduccion de areas de superficie - Database Mail XPs]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_4.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_4
+  tags:
+    - reduccion_superficie
+    - cis_2_4
+
+- name: Incluir CIS 2 - [2.5 Reduccion de areas de superficie - Ole Automation Procedures]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_5.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_5
+  tags:
+    - reduccion_superficie
+    - cis_2_5
+
+- name: Incluir CIS 2 - [2.6 Reduccion de areas de superficie - Remote Access]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_6.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_6
+  tags:
+    - reduccion_superficie
+    - cis_2_6
+
+- name: Incluir CIS 2 - [2.7 Reduccion de areas de superficie - Remote Admin Connections]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_7.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_7
+  tags:
+    - reduccion_superficie
+    - cis_2_7
+
+- name: Incluir CIS 2 - [2.8 Reduccion de areas de superficie - Scan for Startup Procs]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_8.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_8
+  tags:
+    - reduccion_superficie
+    - cis_2_8
+
+- name: Incluir CIS 2 - [2.9 Reduccion de areas de superficie - Trustworthy Database Property]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_9.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_9
+  tags:
+    - reduccion_superficie
+    - cis_2_9
+
+- name: Incluir CIS 2 - [2.10 Reduccion de areas de superficie - Protocolos innecesarios SQL]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_10.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_10
+  tags:
+    - reduccion_superficie
+    - cis_2_10
+
+- name: Incluir CIS 2 - [2.11 Reduccion de areas de superficie - SQL Server Port Configuration]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_11.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_11
+  tags:
+    - reduccion_superficie
+    - cis_2_11
+
+- name: Incluir CIS 2 - [2.12 Reduccion de areas de superficie - Hide Instance]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_12.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_12
+  tags:
+    - reduccion_superficie
+    - cis_2_12
+
+- name: Incluir CIS 2 - [2.13 Reduccion de areas de superficie - Disable SA Account]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_13.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_13
+  tags:
+    - reduccion_superficie
+    - cis_2_13
+
+- name: Incluir CIS 2 - [2.14 Reduccion de areas de superficie - Rename SA Account]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_14.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_14
+  tags:
+    - reduccion_superficie
+    - cis_2_14
+
+- name: Incluir CIS 2 - [2.15 Reduccion de areas de superficie - Auto Close for Contained Databases]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_15.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_15
+  tags:
+    - reduccion_superficie
+    - cis_2_15
+
+- name: Incluir CIS 2 - [2.16 Reduccion de areas de superficie - No Login Named SA]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_16.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_16
+  tags:
+    - reduccion_superficie
+    - cis_2_16
+
+- name: Incluir CIS 2 - [2.17 Reduccion de areas de superficie - CLR Strict Security]
+  ansible.builtin.include_tasks:
+    file: reduccion_superficie/cis_2_17.yml
+    apply:
+      tags:
+        - reduccion_superficie
+        - cis_2_17
+  tags:
+    - reduccion_superficie
+    - cis_2_17
+
+# CIS 3 - Autenticación y Autorización
+- name: Incluir CIS 3 - [3.1 Autenticación y Autorización - Modo de Autenticación del Servidor]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_1.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_1
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_1
+
+- name: Incluir CIS 3 - [3.2 Permisos CONNECT del usuario guest]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_2.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_2
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_2
+
+- name: Incluir CIS 3 - [3.3 Permisos de usuarios - Eliminar usuarios huérfanos]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_3.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_3
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_3
+
+- name: Incluir CIS 3 - [3.4 Autenticación SQL en bases de datos contenidas]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_4.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_4
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_4
+
+- name: Incluir CIS 3 - [3.5 Cuenta de servicio MSSQL del servidor SQL no es un administrador]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_5.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_5
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_5
+
+- name: Incluir CIS 3 - [3.6 Cuenta de servicio SQLAgent del servidor SQL no es un administrador]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_6.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_6
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_6
+
+- name: Incluir CIS 3 - [3.7 Cuenta de servicio MSSQLFDLauncher del servidor SQL no es un administrador]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_7.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_7
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_7
+
+- name: Incluir CIS 3 - [3.8 Permisos del rol de servidor public]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_8.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_8
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_8
+
+- name: Incluir CIS 3 - [3.9 Grupos BUILTIN como SQL Logins]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_9.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_9
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_9
+
+- name: Incluir CIS 3 - [3.10 Grupos locales de Windows como SQL Logins]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_10.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_10
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_10
+
+- name: Incluir CIS 3 - [3.11 Public Role Access to SQL Agent Proxies]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_11.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_11
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_11
+
+- name: Incluir CIS 3 - [3.12 Funcion SYSADMIN]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_12.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_12
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_12
+
+- name: Incluir CIS 3 - [3.13 Pertenencia a roles de administrador en MSDB]
+  ansible.builtin.include_tasks:
+    file: autenticacion_autorizacion/cis_3_13.yml
+    apply:
+      tags:
+        - autenticacion_autorizacion
+        - cis_3_13
+  tags:
+    - autenticacion_autorizacion
+    - cis_3_13
+
+# CIS 4 - Políticas de contraseñas
+- name: Incluir CIS 4 - [4.1 Políticas de contraseñas - MUST_CHANGE para logins SQL]
+  ansible.builtin.include_tasks:
+    file: politicas_contrasenas/cis_4_1.yml
+    apply:
+      tags:
+        - politicas_contrasenas
+        - cis_4_1
+  tags:
+    - politicas_contrasenas
+    - cis_4_1
+
+- name: Incluir CIS 4 - [4.2 Autenticación y Autorización - CHECK_EXPIRATION para logins SQL]
+  ansible.builtin.include_tasks:
+    file: politicas_contrasenas/cis_4_2.yml
+    apply:
+      tags:
+        - politicas_contrasenas
+        - cis_4_2
+  tags:
+    - politicas_contrasenas
+    - cis_4_2
+
+- name: Incluir CIS 4 - [4.3 Gestión de Contraseñas - CHECK_POLICY para logins SQL]
+  ansible.builtin.include_tasks:
+    file: politicas_contrasenas/cis_4_3.yml
+    apply:
+      tags:
+        - politicas_contrasenas
+        - cis_4_3
+  tags:
+    - politicas_contrasenas
+    - cis_4_3
+
+# CIS 5 - Registro y auditoría
+- name: Incluir CIS 5 - [5.1 Numero maximo de archivos de registro de errores >= 12]
+  ansible.builtin.include_tasks:
+    file: registro_auditoria/cis_5_1.yml
+    apply:
+      tags:
+        - registro_auditoria
+        - cis_5_1
+  tags:
+    - registro_auditoria
+    - cis_5_1
+
+- name: Incluir CIS 5 - [5.2 Registro y auditoría - Default Trace Enabled]
+  ansible.builtin.include_tasks:
+    file: registro_auditoria/cis_5_2.yml
+    apply:
+      tags:
+        - registro_auditoria
+        - cis_5_2
+  tags:
+    - registro_auditoria
+    - cis_5_2
+
+- name: Incluir CIS 5 - [5.3 Registro y auditoría - Login Auditing]
+  ansible.builtin.include_tasks:
+    file: registro_auditoria/cis_5_3.yml
+    apply:
+      tags:
+        - registro_auditoria
+        - cis_5_3
+  tags:
+    - registro_auditoria
+    - cis_5_3
+
+- name: Incluir CIS 5 - [5.4 Registro y auditoría - SQL Server Audit]
+  ansible.builtin.include_tasks:
+    file: registro_auditoria/cis_5_4.yml
+    apply:
+      tags:
+        - registro_auditoria
+        - cis_5_4
+  tags:
+    - registro_auditoria
+    - cis_5_4
+
+# CIS 6 - Desarrollo de aplicaciones
+- name: Incluir CIS 6 - [6.1 Desarrollo de aplicaciones - BD Aplicadas desinfectadas]
+  ansible.builtin.include_tasks:
+    file: desarrollo_aplicaciones/cis_6_1.yml
+    apply:
+      tags:
+        - desarrollo_aplicaciones
+        - cis_6_1
+  tags:
+    - desarrollo_aplicaciones
+    - cis_6_1
+
+- name: Incluir CIS 6 - [6.2 Desarrollo de aplicaciones - CLR Assembly Permission Set]
+  ansible.builtin.include_tasks:
+    file: desarrollo_aplicaciones/cis_6_2.yml
+    apply:
+      tags:
+        - desarrollo_aplicaciones
+        - cis_6_2
+  tags:
+    - desarrollo_aplicaciones
+    - cis_6_2
+
+# CIS 7 - Cifrado
+- name: Incluir CIS 7 - [7.1 Cifrado - Algoritmo de cifrado de clave simétrica]
+  ansible.builtin.include_tasks:
+    file: cifrado/cis_7_1.yml
+    apply:
+      tags:
+        - cifrado
+        - cis_7_1
+  tags:
+    - cifrado
+    - cis_7_1
+
+- name: Incluir CIS 7 - [7.2 Cifrado - Tamaño de clave asimétrica]
+  ansible.builtin.include_tasks:
+    file: cifrado/cis_7_2.yml
+    apply:
+      tags:
+        - cifrado
+        - cis_7_2
+  tags:
+    - cifrado
+    - cis_7_2

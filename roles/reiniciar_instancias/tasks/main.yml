@@ -1,0 +1,36 @@
+---
+# tasks file for roles/reiniciar_instancias
+
+# Mostrar el valor de la variable de reinicio para depuración
+- name: Mostrar configuración de reinicio de instancias
+  ansible.builtin.debug:
+    msg: "Reinicio de instancias configurado como: {{ reiniciar_instancias_allowed | upper }}"
+
+# Procesar resultados y detectar instancias que requieren reinicio
+- name: Identificar instancias que requieren reinicio
+  ansible.builtin.set_fact:
+    instancias_reinicio: "{{ instancias_reinicio | default([]) + [item.instance_name] }}"
+  loop: "{{ instances_results }}"
+  when: >
+    (item.cis_2_6 is defined and item.cis_2_6.requires_restart | default(false)) or
+    (item.cis_2_8 is defined and item.cis_2_8.requires_restart | default(false)) or
+    (item.cis_2_12 is defined and item.cis_2_12.requires_restart | default(false))
+  # Otros CIS que requieran reinicio
+
+- name: Mostrar instancias que requieren reinicio
+  ansible.builtin.debug:
+    msg: "Instancias que requieren reinicio:
+      {{ instancias_reinicio | default([]) | join(', ') if instancias_reinicio | default([]) | length > 0 else 'Ninguna' }}"
+
+# Si el reinicio está permitido, reiniciar las instancias que lo requieren
+- name: Reiniciar instancias si está permitido
+  when: reiniciar_instancias_allowed | upper == 'SI' and instancias_reinicio | default([]) | length > 0
+  block:
+    - name: Reiniciar servicios SQL Server para instancias que requieren reinicio
+      ansible.windows.win_service:
+        name: "{{ 'MSSQLSERVER' if item == 'MSSQLSERVER' else 'MSSQL$' + item }}"
+        state: restarted
+        force_dependent_services: true
+      loop: "{{ instancias_reinicio | default([]) }}"
+      when: instancias_reinicio | default([]) | length > 0
+      register: sql_services_restarted

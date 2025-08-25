@@ -1,0 +1,203 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 4.2 - CHECK_EXPIRATION para logins SQL en rol sysadmin ===========
+- name: Fase 1 - Verificar CHECK_EXPIRATION para logins SQL en rol sysadmin (CIS 4.2)
+  block:
+    - name: Fase 1 (Check) - Verificar configuración actual
+      block:
+        - name: (Check - CIS 4.2) - Capturar logins SQL sin CHECK_EXPIRATION
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }}
+            -Q "{{ hardening_cis_4_2_check }}"
+            -h-1 -W -s "|"
+          register: check_result
+          changed_when: false
+          vars:
+            hardening_cis_4_2_check: >-
+              SET NOCOUNT ON;
+              SELECT l.[name], 'sysadmin membership' AS 'Access_Method'
+              FROM sys.sql_logins AS l
+              WHERE
+              IS_SRVROLEMEMBER('sysadmin',name) = 1
+              AND l.is_expiration_checked = 0
+              UNION ALL
+              SELECT l.[name], 'CONTROL SERVER' AS 'Access_Method'
+              FROM sys.sql_logins AS l
+              JOIN sys.server_permissions AS p
+              ON l.principal_id = p.grantee_principal_id
+              WHERE p.type = 'CL' AND p.state IN ('G', 'W')
+              AND l.is_expiration_checked = 1;
+
+        # Guardar la salida completa para el reporte
+        - name: (Check - CIS 4.2) - Guardar salida completa
+          ansible.builtin.set_fact:
+            sql_logins_output_raw: "{{ check_result.stdout_lines }}"
+            sql_logins_output_error: "{{ check_result.stderr }}"
+
+        # Procesar resultado para obtener la lista de logins que necesitan remediación
+        - name: (Check - CIS 4.2) - Procesar resultado para obtener lista de logins
+          ansible.builtin.set_fact:
+            sql_logins_to_fix: "{{ sql_logins_output_raw | reject('match', '^$') | reject('search', '-') | reject('search', 'name') | list }}"
+
+        - name: (Check - CIS 4.2) - Mostrar logins que necesitan remediación
+          ansible.builtin.debug:
+            msg: "Logins SQL sin CHECK_EXPIRATION en rol sysadmin o con CONTROL SERVER: {{ sql_logins_to_fix }}"
+
+        # Verificar si se requiere remediación
+        - name: (Check - CIS 4.2) - Verificar si se requiere remediación
+          ansible.builtin.set_fact:
+            cis_4_2_compliant_initial: "{{ sql_logins_to_fix | length == 0 }}"
+            cis_4_2_needs_remediation: "{{ sql_logins_to_fix | length > 0 }}"
+
+        # Extraer nombres de login para remediación
+        - name: (Check - CIS 4.2) - Inicializar lista de logins a corregir
+          ansible.builtin.set_fact:
+            logins_list: []
+          when: sql_logins_to_fix | length > 0
+
+        - name: (Check - CIS 4.2) - Extraer nombres de logins para remediación
+          ansible.builtin.set_fact:
+            logins_list: "{{ logins_list + [current_item.split('|')[0] | trim] }}"
+          loop: "{{ sql_logins_to_fix }}"
+          loop_control:
+            loop_var: current_item
+          when: sql_logins_to_fix | length > 0
+
+        - name: (Check - CIS 4.2) - Mostrar lista de logins a corregir
+          ansible.builtin.debug:
+            msg: "Logins SQL a corregir: {{ logins_list | default([]) }}"
+          when: cis_4_2_needs_remediation
+
+    # BLOQUE PARA MODO ASSESSMENT: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (Assessment Mode) - Establecer variables finales cuando ya cumple
+      when: assessment_mode | default(false) | bool
+      block:
+        - name: (Assessment Mode - CIS 4.2) - Establecer variables finales
+          ansible.builtin.set_fact:
+            sql_logins_output_raw_final: "{{ sql_logins_output_raw }}"
+            sql_logins_output_error_final: "{{ sql_logins_output_error | default('') }}"
+            sql_logins_to_fix_final: []
+            cis_4_2_compliant_final: true
+            cis_4_2_was_remediated: false
+            logins_fixed: []
+
+    - name: Fase 1 (Remediation) - Activar CHECK_EXPIRATION para logins SQL
+      when: cis_4_2_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (Information Mode - CIS 4.2) - Establecer variables finales
+          ansible.builtin.set_fact:
+            sql_logins_output_raw_final: "{{ sql_logins_output_raw }}"
+            sql_logins_output_error_final: "{{ sql_logins_output_error | default('') }}"
+            sql_logins_to_fix_final: []
+            cis_4_2_compliant_final: "{{ cis_4_2_compliant_initial }}"
+            cis_4_2_was_remediated: false
+            logins_fixed: []
+
+    #        - name: (Remediation - CIS 4.2) - Activar CHECK_EXPIRATION para cada login
+    #          ansible.windows.win_shell: >-
+    #            sqlcmd {{ sql_connection }}
+    #            -Q "{{ hardening_cis_4_2_remediation }}"
+    #            -h-1
+    #          register: remediation_results
+    #          loop: "{{ logins_list }}"
+    #          loop_control:
+    #            loop_var: remediation_item
+    #          vars:
+    #            hardening_cis_4_2_remediation: >-
+    #              USE [master];
+    #              ALTER LOGIN [{{ remediation_item }}] WITH CHECK_EXPIRATION = ON;
+    #
+    #        # Verificar nuevamente para confirmar la remediación
+    #        - name: (Remediation - CIS 4.2) - Verificar después de remediación
+    #          ansible.windows.win_shell: >-
+    #            sqlcmd {{ sql_connection }}
+    #            -Q "{{ hardening_cis_4_2_check }}"
+    #            -h-1 -W -s "|"
+    #          register: final_check_result
+    #          changed_when: false
+    #          vars:
+    #            hardening_cis_4_2_check: >-
+    #              SET NOCOUNT ON;
+    #              SELECT l.[name], 'sysadmin membership' AS 'Access_Method'
+    #              FROM sys.sql_logins AS l
+    #              WHERE
+    #              IS_SRVROLEMEMBER('sysadmin',name) = 1
+    #              AND l.is_expiration_checked = 0
+    #              UNION ALL
+    #              SELECT l.[name], 'CONTROL SERVER' AS 'Access_Method'
+    #              FROM sys.sql_logins AS l
+    #              JOIN sys.server_permissions AS p
+    #              ON l.principal_id = p.grantee_principal_id
+    #              WHERE p.type = 'CL' AND p.state IN ('G', 'W')
+    #              AND l.is_expiration_checked = 1;
+    #
+    #        # Guardar la salida completa final para el reporte
+    #        - name: (Remediation - CIS 4.2) - Guardar salida final completa
+    #          ansible.builtin.set_fact:
+    #            sql_logins_output_raw_final: "{{ final_check_result.stdout_lines }}"
+    #            sql_logins_output_error_final: "{{ final_check_result.stderr | default('') }}"
+    #
+    #        # Procesar resultado final
+    #        - name: (Remediation - CIS 4.2) - Procesar resultado final
+    #          ansible.builtin.set_fact:
+    #            sql_logins_to_fix_final: "{{ sql_logins_output_raw_final | reject('match', '^$') | reject('search', '-') | reject('search', 'name') | list }}"
+    #
+    #        - name: (Remediation - CIS 4.2) - Evaluar cumplimiento final
+    #          ansible.builtin.set_fact:
+    #            cis_4_2_compliant_final: "{{ sql_logins_to_fix_final | length == 0 }}"
+    #            cis_4_2_was_remediated: true
+    #            logins_fixed: "{{ logins_list | difference(sql_logins_to_fix_final | map('split', '|') | map('first') | map('trim') | list) }}"
+
+    # BLOQUE: cuando no se requiere remediación, establecer variables finales
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_4_2_needs_remediation and not (assessment_mode | default(false) | bool)
+      block:
+        - name: (No Remediation - CIS 4.2) - Establecer variables finales
+          ansible.builtin.set_fact:
+            sql_logins_output_raw_final: "{{ sql_logins_output_raw }}"
+            sql_logins_output_error_final: "{{ sql_logins_output_error | default('') }}"
+            sql_logins_to_fix_final: []
+            cis_4_2_compliant_final: true
+            cis_4_2_was_remediated: false
+            logins_fixed: []
+
+# Agregar los resultados de esta instancia a la lista global
+- name: Agregar resultados de CHECK_EXPIRATION para logins SQL a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_4_2] }}"
+  vars:
+    instance_result_cis_4_2:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_4_2:
+        cis_id: "CIS 4.2"
+        parametro: "CHECK_EXPIRATION para logins SQL"
+        initial_state:
+          logins_count: "{{ sql_logins_to_fix | length }}"
+          logins_list: "{{ logins_list | default([]) }}"
+          output_raw: "{{ sql_logins_output_raw }}"
+          output_error: "{{ sql_logins_output_error | default('') }}"
+        final_state:
+          logins_count: "{{ sql_logins_to_fix_final | length }}"
+          logins_list: "{{ sql_logins_to_fix_final | map('split', '|') | map('first') | map('trim') | list }}"
+          output_raw: "{{ sql_logins_output_raw_final }}"
+          output_error: "{{ sql_logins_output_error_final | default('') }}"
+          logins_fixed: "{{ logins_fixed | default([]) }}"
+        compliant_initial: "{{ cis_4_2_compliant_initial }}"
+        compliant_final: "{{ cis_4_2_compliant_final }}"
+        was_remediated: "{{ cis_4_2_was_remediated | default(false) }}"

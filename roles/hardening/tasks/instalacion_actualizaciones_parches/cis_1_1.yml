@@ -1,0 +1,194 @@
+---
+# Configurar la cadena de conexión para cada instancia
+- name: Configurar la cadena de conexión para la instancia actual
+  block:
+    - name: Configurar conexión para instancia por defecto (MSSQLSERVER)
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost -E"
+      when: hardening_current_instance == "MSSQLSERVER"
+
+    - name: Configurar conexión para instancia nombrada
+      ansible.builtin.set_fact:
+        sql_connection: "-S localhost\\{{ hardening_current_instance }} -E"
+      when: hardening_current_instance != "MSSQLSERVER"
+
+    - name: Mostrar información de la instancia actual
+      ansible.builtin.debug:
+        msg: "Procesando instancia: {{ hardening_current_instance }} con conexión: {{ sql_connection }}"
+
+# =========== CIS 1.1 - SQL Server Updates y Parches ===========
+- name: Fase 1 - Verificar Actualizaciones SQL Server (CIS 1.1)
+  block:
+    - name: Fase 1 (Check) - Verificar Nivel de Parches SQL Server
+      block:
+        - name: (Check - CIS 1.1) - Capturar información de versión y parches
+          ansible.windows.win_shell: >-
+            sqlcmd {{ sql_connection }} -Q "SELECT
+            SUBSTRING(@@VERSION, 1, 26) AS Version,
+            SERVERPROPERTY('ProductLevel') AS ActualizacionMayor,
+            SERVERPROPERTY('ProductUpdateLevel') AS ActualizacionMenor,
+            SERVERPROPERTY('ProductVersion') AS VersionCompleta" -h-1 -W -s ","
+          register: sql_updates_result
+          changed_when: false
+
+        - name: (Check - CIS 1.1) - Procesar resultado
+          ansible.builtin.set_fact:
+            sql_version_info: "{{ sql_updates_result.stdout_lines[0].split(',')[0:] }}"
+
+        - name: (Check - CIS 1.1) - Mostrar resultado
+          ansible.builtin.debug:
+            msg:
+              - "Información de versión de SQL Server:"
+              - " * Versión = {{ sql_version_info[0] }}"
+              - " * Actualización Mayor = {{ sql_version_info[1] }}"
+              - " * Actualización Menor = {{ sql_version_info[2] }}"
+              - " * Versión Completa = {{ sql_version_info[3] }}"
+
+        # Preparar valores por defecto
+        - name: (Check - CIS 1.1) - Preparar valores por defecto
+          ansible.builtin.set_fact:
+            cis_1_1_reference_found: false
+            cis_1_1_compliant_initial: false
+            cis_1_1_reference_version: "No disponible"
+            cis_1_1_reference_update_level: "No disponible"
+
+        # Leer archivo CSV de referencia desde server_ansible
+        - name: (Check - CIS 1.1) - Leer archivo CSV de versiones actualizadas
+          ansible.builtin.slurp:
+            src: /tmp/sql_versions.csv
+          register: sql_versions_csv_b64
+          delegate_to: server_ansible
+          failed_when: false
+
+        # Solo procesar si el archivo existe
+        - name: (Check - CIS 1.1) - Procesar archivo CSV si existe
+          when: sql_versions_csv_b64 is defined and sql_versions_csv_b64.content is defined
+          block:
+            - name: (Check - CIS 1.1) - Decodificar CSV
+              ansible.builtin.set_fact:
+                sql_versions_csv: "{{ sql_versions_csv_b64['content'] | b64decode }}"
+
+            # Extraer la versión principal (2022, 2019, etc.)
+            - name: (Check - CIS 1.1) - Extraer versión principal
+              ansible.builtin.set_fact:
+                sql_major_version: "{{ sql_version_info[0] | regex_search('SQL Server (\\d+)', '\\1') | first }}"
+
+            # Buscar en el CSV la versión correspondiente
+            - name: (Check - CIS 1.1) - Buscar referencia en CSV para SQL Server {{ sql_major_version }}
+              ansible.builtin.set_fact:
+                version_lines: "{{ sql_versions_csv.split('\n') | select('search', sql_major_version) | list }}"
+
+            - name: (Check - CIS 1.1) - Extraer última línea de versión (la más reciente)
+              ansible.builtin.set_fact:
+                latest_version_line: "{{ version_lines | last }}"
+                cis_1_1_reference_found: true
+              when: version_lines is defined and version_lines | length > 0
+
+            - name: (Check - CIS 1.1) - Extraer valores de referencia
+              ansible.builtin.set_fact:
+                cis_1_1_reference_version: "{{ latest_version_line.split(',')[3] | trim }}"
+                cis_1_1_reference_update_level: "{{ latest_version_line.split(',')[1] | trim }}"
+              when: latest_version_line is defined
+
+            # Realizar la comparación de versiones (versión numérica)
+            - name: (Check - CIS 1.1) - Extraer versiones numéricas para comparación
+              ansible.builtin.set_fact:
+                current_version_parts: "{{ sql_version_info[3].split('.') }}"
+                reference_version_parts: "{{ cis_1_1_reference_version.split('.') }}"
+              when: cis_1_1_reference_found
+
+            - name: (Check - CIS 1.1) - Determinar si la versión actual es igual o superior
+              ansible.builtin.set_fact:
+                cis_1_1_compliant_initial: >-
+                  {{
+                    current_version_parts[0] | int > reference_version_parts[0] | int or
+                    (current_version_parts[0] | int == reference_version_parts[0] | int and
+                     current_version_parts[1] | int > reference_version_parts[1] | int) or
+                    (current_version_parts[0] | int == reference_version_parts[0] | int and
+                     current_version_parts[1] | int == reference_version_parts[1] | int and
+                     current_version_parts[2] | int >= reference_version_parts[2] | int)
+                  }}
+              when: cis_1_1_reference_found
+
+            - name: (Check - CIS 1.1) - Mostrar resultado de comparación
+              ansible.builtin.debug:
+                msg:
+                  - "Versión de referencia: {{ cis_1_1_reference_version }}"
+                  - "Nivel de actualización de referencia: {{ cis_1_1_reference_update_level }}"
+                  - "¿Versión actual conforme?: {{ cis_1_1_compliant_initial }}"
+              when: cis_1_1_reference_found
+
+        - name: (Check - CIS 1.1) - Mostrar advertencia si no se encuentra referencia
+          ansible.builtin.debug:
+            msg: >-
+              ADVERTENCIA: No se pudo encontrar información de referencia para SQL Server {{ sql_version_info[0] }}.
+              Verifique que el archivo /tmp/sql_versions.csv existe y está actualizado.
+          when: not cis_1_1_reference_found
+
+        # Verificar si se requiere remediación
+        - name: (Check - CIS 1.1) - Verificar si se requiere remediación
+          ansible.builtin.set_fact:
+            cis_1_1_needs_remediation: "{{ not cis_1_1_compliant_initial and cis_1_1_reference_found }}"
+
+    # La remediación para este control es manual
+    - name: Fase 1 (Remediation) - Instrucciones para actualizar SQL Server
+      when: cis_1_1_needs_remediation
+      block:
+        - name: (Remediation - CIS 1.1) - Mostrar mensaje de remediación manual
+          ansible.builtin.debug:
+            msg:
+              - "ACCIÓN MANUAL REQUERIDA: La versión de SQL Server no está actualizada a la última versión recomendada."
+              - "Se recomienda actualizar SQL Server a la versión {{ cis_1_1_reference_version }} o superior."
+              - "Descargar desde: https://learn.microsoft.com/en-us/troubleshoot/sql/releases/download-and-install-latest-updates"
+
+        # Variables finales para el reporte
+        - name: (Remediation - CIS 1.1) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_1_1_compliant_final: false
+            cis_1_1_was_remediated: false
+            cis_1_1_manual_remediation_required: true
+
+    # BLOQUE: cuando no se requiere remediación
+    - name: Fase 1 (No Remediation Needed) - Establecer variables finales cuando ya cumple
+      when: not cis_1_1_needs_remediation
+      block:
+        - name: (No Remediation - CIS 1.1) - Establecer variables finales
+          ansible.builtin.set_fact:
+            cis_1_1_compliant_final: "{{ cis_1_1_compliant_initial }}"
+            cis_1_1_was_remediated: false
+            cis_1_1_manual_remediation_required: false
+
+# Agregar los resultados a la lista global (independientemente de si se requiere remediación o no)
+- name: Agregar resultados de SQL Server Updates a la lista global
+  ansible.builtin.set_fact:
+    instances_results: "{{ instances_results | default([]) + [instance_result_cis_1_1] }}"
+  vars:
+    instance_result_cis_1_1:
+      instance_name: "{{ hardening_current_instance }}"
+      cis_1_1:
+        cis_id: "CIS 1.1"
+        parametro: "Actualizaciones de SQL Server"
+        description: "Asegúrese de que estén instaladas las últimas actualizaciones acumulativas y de seguridad de SQL Server."
+        sql_version_info:
+          version: "{{ sql_version_info[0] }}"
+          actualizacion_mayor: "{{ sql_version_info[1] }}"
+          actualizacion_menor: "{{ sql_version_info[2] }}"
+          version_completa: "{{ sql_version_info[3] }}"
+        reference_info:
+          found: "{{ cis_1_1_reference_found | default(false) }}"
+          version: "{{ cis_1_1_reference_version | default('No disponible') }}"
+          update_level: "{{ cis_1_1_reference_update_level | default('No disponible') }}"
+        verificacion: >-
+          Para determinar el nivel de parche de SQL Server, ejecute:
+          SELECT SUBSTRING(@@VERSION, 1, 26) AS Version,
+          SERVERPROPERTY('ProductLevel') AS ActualizacionMayor,
+          SERVERPROPERTY('ProductUpdateLevel') AS ActualizacionMenor,
+          SERVERPROPERTY('ProductVersion') AS VersionCompleta;
+        implementacion: >-
+          Identifique la versión actual y asegúrese de contener las últimas correcciones de seguridad.
+          Pruebe las actualizaciones antes de aplicarlas en producción.
+        nota: "Los parches de SQL Server contienen actualizaciones que solucionan problemas de seguridad y funcionalidad del producto."
+        compliant_initial: "{{ cis_1_1_compliant_initial | default(false) }}"
+        compliant_final: "{{ cis_1_1_compliant_final | default(false) }}"
+        was_remediated: "{{ cis_1_1_was_remediated | default(false) }}"
+        manual_remediation_required: "{{ cis_1_1_manual_remediation_required | default(true) }}"
